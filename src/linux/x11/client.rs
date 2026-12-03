@@ -57,6 +57,7 @@ use crate::linux::{
     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
 };
 use crate::linux::{LinuxCommon, LinuxKeyboardLayout, X11Window, modifiers_from_xinput_info};
+use crate::linux::external_drop::{self, DropWindow, ExternalDropEvent}; // ShareX patch: #436
 
 use gpui::{
     AnyWindowHandle, Bounds, ClipboardItem, CursorStyle, FileDropEvent, FrameRequestSource,
@@ -157,6 +158,29 @@ pub struct Xdnd {
     drag_type: u32,
     retrieved: bool,
     position: Point<Pixels>,
+    /// The first of the external drop handler's types the drag offers, as an atom. // ShareX patch: #436
+    wanted: Option<(u32, String)>, // ShareX patch: #436
+    /// The drag goes to the external drop handler: `drag_type` is `wanted`. // ShareX patch: #436
+    external: bool, // ShareX patch: #436
+    /// The handler was told the drag entered. // ShareX patch: #436
+    entered: bool, // ShareX patch: #436
+    /// The time of the one request for the handler's type, whose answer is the only one read. // ShareX patch: #436
+    requested: Option<u32>, // ShareX patch: #436
+    /// The drag was dropped before its data came, at this position: the drop waits for it. // ShareX patch: #436
+    pending_drop: Option<Point<Pixels>>, // ShareX patch: #436
+    /// The window the drag is over, when the handler may take it: the only requestor whose answer is read. // ShareX patch: #436
+    target: xproto::Window, // ShareX patch: #436
+    /// The property the outstanding request asked the answer to be put in. // ShareX patch: #436
+    property: u32, // ShareX patch: #436
+}
+
+// ShareX patch: #436
+impl Xdnd {
+    /// GPUI gets the drag's events: there is no handler for it, or its file list has come and has local files. Until
+    /// then a drag the handler may take sends GPUI nothing.
+    fn gpui_owns(&self) -> bool {
+        !self.external && (self.wanted.is_none() || self.retrieved)
+    }
 }
 
 #[derive(Debug)]
@@ -272,6 +296,14 @@ impl X11ClientStatePtr {
             state.cursor_hidden_window = None;
         }
         state.cursor_styles.remove(&x_window);
+        // A drag the external drop handler may take over a closing window is over, and a drop waiting there refused. // ShareX patch: #436
+        if state.xdnd_state.wanted.is_some() && state.xdnd_state.target == x_window { // ShareX patch: #436
+            if state.xdnd_state.pending_drop.is_some() { // ShareX patch: #436
+                xdnd_refuse(&mut state); // ShareX patch: #436
+            } // ShareX patch: #436
+            state.xdnd_state = Xdnd::default(); // ShareX patch: #436
+        } // ShareX patch: #436
+        xdnd_forget_window(x_window); // ShareX patch: #436
     }
 
     pub fn update_ime_position(&self, bounds: Bounds<Pixels>) {
@@ -875,6 +907,106 @@ impl X11Client {
         }
     }
 
+    // ShareX patch: #436
+    /// The answer to a request for the data of a drag the external drop handler may take: its file list, which goes
+    /// to GPUI when it has a local file, else the handler's type. Only the answer to the drag's one outstanding
+    /// request, for the window it is over, is read.
+    fn xdnd_handler_reply(&self, window: X11WindowStatePtr, event: xproto::SelectionNotifyEvent) -> Option<()> {
+        let mut state = self.0.borrow_mut();
+        let x = &state.xdnd_state;
+        if x.wanted.is_none()
+            || x.retrieved
+            || event.requestor != x.target
+            || event.selection != state.atoms.XdndSelection
+            || event.target != x.drag_type
+            || x.requested != Some(event.time)
+            || (event.property != x11rb::NONE && event.property != x.property)
+        {
+            xdnd_discard_answer(&state.xcb_connection, event.requestor, event.property);
+            return Some(());
+        }
+        let data = if event.property == x11rb::NONE {
+            None
+        } else {
+            xdnd_read_data(&state.xcb_connection, event.requestor, event.property)
+        };
+        let position = state.xdnd_state.position;
+        let pending_drop = state.xdnd_state.pending_drop;
+
+        if !state.xdnd_state.external {
+            let Some(file_list) = data.and_then(|d| String::from_utf8(d).ok()) else {
+                xdnd_refuse(&mut state);
+                return Some(());
+            };
+            // No local file, as a link from a browser: the handler's type.
+            if external_drop::has_no_local_file(&file_list) {
+                let wanted = state.xdnd_state.wanted.as_ref()?.0;
+                state.xdnd_state.drag_type = wanted;
+                state.xdnd_state.external = true;
+                let property = xdnd_free_property(&state.xcb_connection, &state.atoms);
+                let converted = check_reply(
+                    || "Failed to convert selection for drag and drop",
+                    state.xcb_connection.convert_selection(
+                        event.requestor,
+                        state.atoms.XdndSelection,
+                        wanted,
+                        property,
+                        event.time,
+                    ),
+                )
+                .log_err();
+                match converted {
+                    Some(()) => {
+                        xdnd_reserve_property(property, (event.requestor, wanted, event.time));
+                        state.xdnd_state.requested = Some(event.time);
+                        state.xdnd_state.property = property;
+                    }
+                    None => xdnd_refuse(&mut state),
+                }
+                return Some(());
+            }
+            // Local files go to GPUI, with a drop that waited for them.
+            let paths: SmallVec<[_; 2]> = file_list
+                .lines()
+                .filter_map(|path| Url::parse(path).log_err())
+                .filter_map(|url| url.to_file_path().ok())
+                .collect();
+            state.xdnd_state.retrieved = true;
+            if pending_drop.is_some() {
+                let x = &state.xdnd_state;
+                xdnd_send_finished(&state.xcb_connection, &state.atoms, x.target, x.other_window, true);
+                state.xdnd_state = Xdnd::default();
+            }
+            drop(state);
+            window.handle_input(PlatformInput::FileDrop(FileDropEvent::Entered { position, paths: gpui::ExternalPaths(paths) }));
+            if let Some(position) = pending_drop {
+                window.handle_input(PlatformInput::FileDrop(FileDropEvent::Submit { position }));
+            }
+            return Some(());
+        }
+
+        // The handler's type.
+        let Some(data) = data else {
+            xdnd_refuse(&mut state);
+            return Some(());
+        };
+        let mime_type = state.xdnd_state.wanted.clone().map(|w| w.1).unwrap_or_default();
+        state.xdnd_state.retrieved = true;
+        state.xdnd_state.entered = true;
+        if pending_drop.is_some() {
+            let x = &state.xdnd_state;
+            xdnd_send_finished(&state.xcb_connection, &state.atoms, x.target, x.other_window, true);
+            state.xdnd_state = Xdnd::default();
+        }
+        drop(state);
+        let target = DropWindow::X11(event.requestor);
+        external_drop::emit(target, ExternalDropEvent::Entered { position, mime_type, data });
+        if let Some(position) = pending_drop {
+            external_drop::emit(target, ExternalDropEvent::Dropped { position });
+        }
+        Some(())
+    }
+
     pub(crate) fn get_window(&self, win: xproto::Window) -> Option<X11WindowStatePtr> {
         let state = self.0.borrow();
         state
@@ -920,6 +1052,9 @@ impl X11Client {
                     return Some(());
                 }
 
+                // The external drop handler's types for the window a drag comes over, asked with no borrow held. // ShareX patch: #436
+                let is_enter = event.type_ == self.0.borrow().atoms.XdndEnter; // ShareX patch: #436
+                let wanted_types = if is_enter { external_drop::wanted_types(DropWindow::X11(event.window)) } else { Vec::new() }; // ShareX patch: #436
                 let mut state = self.0.borrow_mut();
                 if atom == state.atoms._NET_WM_SYNC_REQUEST {
                     window.state.borrow_mut().last_sync_counter =
@@ -930,6 +1065,16 @@ impl X11Client {
                 }
 
                 if event.type_ == state.atoms.XdndEnter {
+                    // An earlier drag that never left is over, and the new one starts afresh: a drop still waiting for // ShareX patch: #436
+                    // its data is refused, and the handler hears its drag left. // ShareX patch: #436
+                    let mut exited = None; // ShareX patch: #436
+                    let x = &state.xdnd_state; // ShareX patch: #436
+                    if x.pending_drop.is_some() { // ShareX patch: #436
+                        xdnd_send_finished(&state.xcb_connection, &state.atoms, x.target, x.other_window, false); // ShareX patch: #436
+                    } else if x.external && x.entered { // ShareX patch: #436
+                        exited = Some(DropWindow::X11(x.target)); // ShareX patch: #436
+                    } // ShareX patch: #436
+                    state.xdnd_state = Xdnd::default(); // ShareX patch: #436
                     state.xdnd_state.other_window = atom;
                     if (arg1 & 0x1) == 0x1 {
                         state.xdnd_state.drag_type = xdnd_get_supported_atom(
@@ -945,12 +1090,42 @@ impl X11Client {
                             state.xdnd_state.drag_type = atom;
                         }
                     }
+                    // Files go to GPUI. Without a file list, a type the handler takes over this window goes to it. // ShareX patch: #436
+                    if !wanted_types.is_empty() { // ShareX patch: #436
+                        let offered = xdnd_offered_atoms(&state.xcb_connection, &state.atoms, atom, arg1, [arg2, arg3, arg4]); // ShareX patch: #436
+                        let wanted = xdnd_wanted_type(&state.xcb_connection, &offered, wanted_types); // ShareX patch: #436
+                        if let Some((wanted_atom, _)) = &wanted { // ShareX patch: #436
+                            if offered.contains(&state.atoms.TextUriList) { // ShareX patch: #436
+                                state.xdnd_state.drag_type = state.atoms.TextUriList; // ShareX patch: #436
+                            } else { // ShareX patch: #436
+                                state.xdnd_state.drag_type = *wanted_atom; // ShareX patch: #436
+                                state.xdnd_state.external = true; // ShareX patch: #436
+                            } // ShareX patch: #436
+                            state.xdnd_state.target = event.window; // ShareX patch: #436
+                        } // ShareX patch: #436
+                        state.xdnd_state.wanted = wanted; // ShareX patch: #436
+                    } // ShareX patch: #436
+                    log::debug!(target: "gpui_linux::external_drop", "X11 drag entered {}: handler type {:?}, external {}", event.window, state.xdnd_state.wanted, state.xdnd_state.external); // ShareX patch: #436
+                    if let Some(exited) = exited { // ShareX patch: #436
+                        drop(state); // ShareX patch: #436
+                        external_drop::emit(exited, ExternalDropEvent::Exited); // ShareX patch: #436
+                    } // ShareX patch: #436
+                } else if state.xdnd_state.wanted.is_some() // ShareX patch: #436
+                    && [state.atoms.XdndLeave, state.atoms.XdndPosition, state.atoms.XdndDrop].contains(&event.type_) // ShareX patch: #436
+                    && (atom != state.xdnd_state.other_window || event.window != state.xdnd_state.target) // ShareX patch: #436
+                { // ShareX patch: #436
+                    // A drag the handler may take only listens to its own source, over its own window. // ShareX patch: #436
                 } else if event.type_ == state.atoms.XdndLeave {
                     let position = state.xdnd_state.position;
+                    let (gpui_owns, entered) = (state.xdnd_state.gpui_owns(), state.xdnd_state.entered); // ShareX patch: #436
                     drop(state);
+                    if gpui_owns { // ShareX patch: #436
                     window
                         .handle_input(PlatformInput::FileDrop(FileDropEvent::Pending { position }));
                     window.handle_input(PlatformInput::FileDrop(FileDropEvent::Exited {}));
+                    } else if entered { // ShareX patch: #436
+                        external_drop::emit(DropWindow::X11(event.window), ExternalDropEvent::Exited); // ShareX patch: #436
+                    } // ShareX patch: #436
                     self.0.borrow_mut().xdnd_state = Xdnd::default();
                 } else if event.type_ == state.atoms.XdndPosition {
                     if let Ok(pos) = get_reply(
@@ -962,46 +1137,80 @@ impl X11Client {
                             px(pos.win_y as f32 / state.scale_factor),
                         );
                     }
-                    if !state.xdnd_state.retrieved {
-                        check_reply(
+                    // A drag the handler may take asks for its file list, and then its data, once each. // ShareX patch: #436
+                    if !state.xdnd_state.retrieved
+                        && (state.xdnd_state.wanted.is_none() || state.xdnd_state.requested.is_none()) // ShareX patch: #436
+                    {
+                        // Into a property of its own, so a late answer for an earlier drag can't overwrite it. // ShareX patch: #436
+                        let property = if state.xdnd_state.wanted.is_some() { xdnd_free_property(&state.xcb_connection, &state.atoms) } else { state.atoms.XDND_DATA }; // ShareX patch: #436
+                        let converted = check_reply( // ShareX patch: #436
                             || "Failed to convert selection for drag and drop",
                             state.xcb_connection.convert_selection(
                                 event.window,
                                 state.atoms.XdndSelection,
                                 state.xdnd_state.drag_type,
-                                state.atoms.XDND_DATA,
+                                property, // ShareX patch: #436
                                 arg3,
                             ),
                         )
                         .log_err();
+                        if state.xdnd_state.wanted.is_some() && converted.is_some() { // ShareX patch: #436
+                            xdnd_reserve_property(property, (event.window, state.xdnd_state.drag_type, arg3)); // ShareX patch: #436
+                            state.xdnd_state.requested = Some(arg3); // ShareX patch: #436
+                            state.xdnd_state.property = property; // ShareX patch: #436
+                        } // ShareX patch: #436
                     }
                     xdnd_send_status(
                         &state.xcb_connection,
                         &state.atoms,
                         event.window,
                         state.xdnd_state.other_window,
-                        arg4,
+                        if state.xdnd_state.external { state.atoms.XdndActionCopy } else { arg4 }, // ShareX patch: #436
                     );
                     let position = state.xdnd_state.position;
+                    let (gpui_owns, entered) = (state.xdnd_state.gpui_owns(), state.xdnd_state.entered); // ShareX patch: #436
                     drop(state);
+                    if gpui_owns { // ShareX patch: #436
                     window
                         .handle_input(PlatformInput::FileDrop(FileDropEvent::Pending { position }));
+                    } else if entered { // ShareX patch: #436
+                        external_drop::emit(DropWindow::X11(event.window), ExternalDropEvent::Moved { position }); // ShareX patch: #436
+                    } // ShareX patch: #436
                 } else if event.type_ == state.atoms.XdndDrop {
+                    // A drag whose data was asked for and hasn't come is dropped once it has. // ShareX patch: #436
+                    let gpui_owns = state.xdnd_state.gpui_owns(); // ShareX patch: #436
+                    if !gpui_owns && !state.xdnd_state.entered && !state.xdnd_state.retrieved && state.xdnd_state.requested.is_some() { // ShareX patch: #436
+                        state.xdnd_state.pending_drop = Some(state.xdnd_state.position); // ShareX patch: #436
+                        log::debug!(target: "gpui_linux::external_drop", "X11 drop before its data: waiting"); // ShareX patch: #436
+                        xdnd_refuse_later(&state); // ShareX patch: #436
+                        return Some(()); // ShareX patch: #436
+                    } // ShareX patch: #436
                     xdnd_send_finished(
                         &state.xcb_connection,
                         &state.atoms,
                         event.window,
                         state.xdnd_state.other_window,
+                        gpui_owns || state.xdnd_state.entered, // ShareX patch: #436
                     );
                     let position = state.xdnd_state.position;
+                    let entered = state.xdnd_state.entered; // ShareX patch: #436
                     drop(state);
+                    if gpui_owns { // ShareX patch: #436
                     window
                         .handle_input(PlatformInput::FileDrop(FileDropEvent::Submit { position }));
+                    } else if entered { // ShareX patch: #436
+                        external_drop::emit(DropWindow::X11(event.window), ExternalDropEvent::Dropped { position }); // ShareX patch: #436
+                    } // ShareX patch: #436
                     self.0.borrow_mut().xdnd_state = Xdnd::default();
                 }
             }
             Event::SelectionNotify(event) => {
                 let window = self.get_window(event.requestor)?;
+                // A drag the external drop handler may take, or a late answer (or refusal) for an earlier one. // ShareX patch: #436
+                let handler_answer = xdnd_handler_answer(&event); // ShareX patch: #436
+                if self.0.borrow().xdnd_state.wanted.is_some() || handler_answer { // ShareX patch: #436
+                    return self.xdnd_handler_reply(window, event); // ShareX patch: #436
+                } // ShareX patch: #436
                 let state = self.0.borrow_mut();
                 let reply = get_reply(
                     || "Failed to get XDND_DATA",
@@ -2414,17 +2623,217 @@ fn xdnd_get_supported_atom(
     0
 }
 
+// ShareX patch: #436
+/// A drag the external drop handler may take whose data didn't come: a drop waiting for it is refused, and a drag
+/// still over the window is taken by no one (its drop is refused).
+fn xdnd_refuse(state: &mut X11ClientState) {
+    if state.xdnd_state.pending_drop.is_some() {
+        let x = &state.xdnd_state;
+        xdnd_send_finished(&state.xcb_connection, &state.atoms, x.target, x.other_window, false);
+        state.xdnd_state = Xdnd::default();
+    } else {
+        state.xdnd_state.external = true;
+        state.xdnd_state.retrieved = true;
+    }
+}
+
+// ShareX patch: #436
+/// How long a drop waits for its data before it is refused.
+const XDND_DROP_TIMEOUT: Duration = Duration::from_secs(5);
+
+// ShareX patch: #436
+/// Refuses the drop waiting for its data in `state` if it still waits after [`XDND_DROP_TIMEOUT`], so a source that
+/// never answers isn't left waiting for `XdndFinished`.
+fn xdnd_refuse_later(state: &X11ClientState) {
+    let (this, source, requested) = (state.this.clone(), state.xdnd_state.other_window, state.xdnd_state.requested);
+    state
+        .loop_handle
+        .insert_source(calloop::timer::Timer::from_duration(XDND_DROP_TIMEOUT), move |_, (), _| {
+            if let Some(client) = this.get_client() {
+                let mut state = client.0.borrow_mut();
+                let x = &state.xdnd_state;
+                if x.pending_drop.is_some() && x.other_window == source && x.requested == requested {
+                    log::warn!("a dropped drag's data didn't come: the drop is refused");
+                    xdnd_refuse(&mut state);
+                }
+            }
+            calloop::timer::TimeoutAction::Drop
+        })
+        .log_err();
+}
+
+// ShareX patch: #436
+/// A property the answers for drags the handler may take go in, and the request (requestor, target, time) whose
+/// answer it still waits for, if any. One an `INCR` transfer was left in waits for good ([`xdnd_keep_property`]).
+struct XdndProperty {
+    atom: u32,
+    waiting: Option<(xproto::Window, u32, u32)>,
+}
+
+thread_local! {
+    // ShareX patch: #436
+    static XDND_PROPERTIES: RefCell<Vec<XdndProperty>> = const { RefCell::new(Vec::new()) };
+}
+
+// ShareX patch: #436
+/// A property for a new request for a drag the handler may take that no earlier request still waits on, so a late
+/// answer for an earlier drag can't land where a newer request reads. A new one (`_SHAREX_XDND_DATA_<n>`) is made
+/// only when every one made so far waits, which takes a source that never answered. `XDND_DATA` if it can't be made.
+fn xdnd_free_property(xcb_connection: &XCBConnection, atoms: &XcbAtoms) -> u32 {
+    XDND_PROPERTIES.with_borrow_mut(|properties| {
+        if let Some(free) = properties.iter().find(|p| p.waiting.is_none()) {
+            return free.atom;
+        }
+        let name = format!("_SHAREX_XDND_DATA_{}", properties.len());
+        match get_reply(|| "Failed to intern a drag data property", xcb_connection.intern_atom(false, name.as_bytes())).log_err() {
+            Some(reply) => {
+                properties.push(XdndProperty { atom: reply.atom, waiting: None });
+                reply.atom
+            }
+            None => atoms.XDND_DATA,
+        }
+    })
+}
+
+// ShareX patch: #436
+/// Marks `property` as waiting for the answer to the request (`requestor`, `target`, `time`) just made.
+fn xdnd_reserve_property(property: u32, request: (xproto::Window, u32, u32)) {
+    XDND_PROPERTIES.with_borrow_mut(|properties| {
+        if let Some(p) = properties.iter_mut().find(|p| p.atom == property) {
+            p.waiting = Some(request);
+        }
+    })
+}
+
+// ShareX patch: #436
+/// Whether a `SelectionNotify` answers a request for a drag the handler may take, or is in one of its properties. The
+/// property its request waited on is free again. A refusal (property `NONE`) is matched by its request alone.
+fn xdnd_handler_answer(event: &xproto::SelectionNotifyEvent) -> bool {
+    let request = (event.requestor, event.target, event.time);
+    XDND_PROPERTIES.with_borrow_mut(|properties| {
+        if let Some(p) = properties
+            .iter_mut()
+            .find(|p| p.waiting == Some(request) && (event.property == x11rb::NONE || event.property == p.atom))
+        {
+            p.waiting = None;
+            return true;
+        }
+        event.property != x11rb::NONE && properties.iter().any(|p| p.atom == event.property)
+    })
+}
+
+// ShareX patch: #436
+/// Never uses `property` again while `window` is open: an `INCR` transfer was left in it there, and its source may
+/// still write to it. The request it waits for (no target) is one no answer matches.
+fn xdnd_keep_property(property: u32, window: xproto::Window) {
+    xdnd_reserve_property(property, (window, x11rb::NONE, 0));
+}
+
+// ShareX patch: #436
+/// Frees the properties requests for `window` wait on, once it is gone: no answer for it will come.
+fn xdnd_forget_window(window: xproto::Window) {
+    XDND_PROPERTIES.with_borrow_mut(|properties| {
+        for p in properties.iter_mut().filter(|p| p.waiting.is_some_and(|(requestor, _, _)| requestor == window)) {
+            p.waiting = None;
+        }
+    })
+}
+
+// ShareX patch: #436
+/// An answer in one of the handler's properties that no request reads: the property is emptied, or kept for good when
+/// an `INCR` transfer was left in it, whose source would write there again once it is emptied.
+fn xdnd_discard_answer(xcb_connection: &XCBConnection, window: xproto::Window, property: u32) {
+    if property == x11rb::NONE || !XDND_PROPERTIES.with_borrow(|properties| properties.iter().any(|p| p.atom == property)) {
+        return;
+    }
+    let type_ = get_reply(|| "Failed to get the drag's data", xcb_connection.get_property(false, window, property, AtomEnum::ANY, 0, 0))
+        .log_err()
+        .map(|reply| reply.type_);
+    let incr = get_reply(|| "Failed to intern INCR", xcb_connection.intern_atom(true, b"INCR")).log_err().map(|r| r.atom);
+    if type_.is_some() && type_ == incr {
+        xdnd_keep_property(property, window);
+    } else {
+        check_reply(|| "Failed to delete the drag's data", xcb_connection.delete_property(window, property)).log_err();
+    }
+}
+
+// ShareX patch: #436
+/// Every type a drag offers: its `XdndTypeList` when the source has more than three, else the three of `XdndEnter`.
+fn xdnd_offered_atoms(
+    xcb_connection: &XCBConnection,
+    atoms: &XcbAtoms,
+    source: xproto::Window,
+    flags: u32,
+    first_three: [u32; 3],
+) -> Vec<u32> {
+    if flags & 0x1 == 0 {
+        return first_three.into_iter().filter(|&a| a != 0).collect();
+    }
+    get_reply(
+        || "Failed to get XDnD type list",
+        xcb_connection.get_property(false, source, atoms.XdndTypeList, AtomEnum::ANY, 0, 1024),
+    )
+    .log_with_level(Level::Warn)
+    .and_then(|reply| reply.value32().map(|v| v.collect()))
+    .unwrap_or_default()
+}
+
+// ShareX patch: #436
+/// The first of `wanted` (the external drop handler's types) that `offered` has, with its atom.
+fn xdnd_wanted_type(xcb_connection: &XCBConnection, offered: &[u32], wanted: Vec<String>) -> Option<(u32, String)> {
+    wanted.into_iter().find_map(|name| {
+        let atom = get_reply(
+            || "Failed to intern a drop type",
+            xcb_connection.intern_atom(true, name.as_bytes()),
+        )
+        .log_err()?
+        .atom;
+        (atom != 0 && offered.contains(&atom)).then_some((atom, name))
+    })
+}
+
+// ShareX patch: #436
+/// The data, in bytes, a drag's source put in `property` on `window`, which is deleted after; `None` when there is
+/// none. Data sent in parts (`INCR`) isn't read: the property is left as it is, as deleting it would start the transfer.
+fn xdnd_read_data(xcb_connection: &XCBConnection, window: xproto::Window, property: u32) -> Option<Vec<u8>> {
+    // At most 64 MiB, in 4-byte units.
+    let reply = get_reply(
+        || "Failed to get the drag's data",
+        xcb_connection.get_property(false, window, property, AtomEnum::ANY, 0, 16 << 20),
+    )
+    .log_err()?;
+    if reply.type_ == x11rb::NONE {
+        return None;
+    }
+    let incr = get_reply(|| "Failed to intern INCR", xcb_connection.intern_atom(true, b"INCR"))
+        .log_err()
+        .map(|r| r.atom);
+    if incr == Some(reply.type_) {
+        log::warn!("drag data sent in parts (INCR) is not read");
+        xdnd_keep_property(property, window);
+        return None;
+    }
+    check_reply(|| "Failed to delete the drag's data", xcb_connection.delete_property(window, property)).log_err();
+    if reply.format != 8 || reply.bytes_after != 0 {
+        log::warn!("drag data in {}-bit units or over 64 MiB is not read", reply.format);
+        return None;
+    }
+    Some(reply.value)
+}
+
 fn xdnd_send_finished(
     xcb_connection: &XCBConnection,
     atoms: &XcbAtoms,
     source: xproto::Window,
     target: xproto::Window,
+    accepted: bool, // ShareX patch: #436
 ) {
+    let action = if accepted { atoms.XdndActionCopy } else { x11rb::NONE }; // ShareX patch: #436
     let message = ClientMessageEvent {
         format: 32,
         window: target,
         type_: atoms.XdndFinished,
-        data: ClientMessageData::from([source, 1, atoms.XdndActionCopy, 0, 0]),
+        data: ClientMessageData::from([source, accepted as u32, action, 0, 0]), // ShareX patch: #436
         sequence: 0,
         response_type: xproto::CLIENT_MESSAGE_EVENT,
     };
@@ -3217,5 +3626,38 @@ mod tests {
 
         // Assert pressing space while on the Czech layout still types a space.
         assert_eq!(key_event_state.key_get_utf8(space), " ");
+    }
+
+    // ShareX patch: #436
+    fn answer(requestor: u32, target: u32, time: u32, property: u32) -> xproto::SelectionNotifyEvent {
+        xproto::SelectionNotifyEvent { response_type: 0, sequence: 0, time, requestor, selection: 0, target, property }
+    }
+
+    // ShareX patch: #436
+    #[test]
+    fn a_drag_property_waits_for_its_own_answer() {
+        XDND_PROPERTIES.with_borrow_mut(|p| *p = vec![XdndProperty { atom: 900, waiting: None }, XdndProperty { atom: 901, waiting: None }]);
+        xdnd_reserve_property(900, (7, 50, 1000));
+        // A free one is given while 900 waits.
+        XDND_PROPERTIES.with_borrow(|p| assert_eq!(p.iter().find(|p| p.waiting.is_none()).map(|p| p.atom), Some(901)));
+        // An answer for another request in 900 is ours to ignore, and 900 still waits.
+        assert!(xdnd_handler_answer(&answer(7, 50, 999, 900)));
+        XDND_PROPERTIES.with_borrow(|p| assert!(p[0].waiting.is_some()));
+        // A refusal for another request isn't ours: GPUI's own requests get those.
+        assert!(!xdnd_handler_answer(&answer(7, 50, 999, x11rb::NONE)));
+        // The refusal for its request frees it.
+        assert!(xdnd_handler_answer(&answer(7, 50, 1000, x11rb::NONE)));
+        XDND_PROPERTIES.with_borrow(|p| assert!(p[0].waiting.is_none()));
+        // So does its answer, and a property an INCR transfer was left in is never freed.
+        xdnd_reserve_property(901, (7, 51, 1001));
+        assert!(xdnd_handler_answer(&answer(7, 51, 1001, 901)));
+        xdnd_keep_property(901, 7);
+        assert!(xdnd_handler_answer(&answer(7, 51, 1001, 901)));
+        XDND_PROPERTIES.with_borrow(|p| assert_eq!(p[1].waiting, Some((7, x11rb::NONE, 0))));
+        // Until its window is gone.
+        xdnd_forget_window(7);
+        XDND_PROPERTIES.with_borrow(|p| assert!(p[1].waiting.is_none()));
+        // Answers in other properties aren't ours.
+        assert!(!xdnd_handler_answer(&answer(7, 51, 1001, 555)));
     }
 }

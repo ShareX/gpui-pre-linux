@@ -48,6 +48,10 @@ x11rb::atom_manager! {
         XdndFinished,
         XdndTypeList,
         XdndActionCopy,
+        XdndActionMove, // ShareX patch: #422
+        XdndActionLink, // ShareX patch: #422
+        XdndProxy, // ShareX patch: #422
+        TARGETS, // ShareX patch: #422
         TextUriList: b"text/uri-list",
         UTF8_STRING,
         TEXT,

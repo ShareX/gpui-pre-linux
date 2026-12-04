@@ -2135,7 +2135,7 @@ impl PlatformWindow for WaylandWindow {
 
     fn start_external_drag(&self, payload: &ExternalDragPayload) -> bool {
         let state = self.borrow();
-        state.client.start_external_drag(&state.surface, payload)
+        state.client.start_external_drag(&state.surface, payload, wayland_client::protocol::wl_data_device_manager::DndAction::Copy | wayland_client::protocol::wl_data_device_manager::DndAction::Move, None) // ShareX patch: #422
     }
 
     fn start_window_resize(&self, edge: gpui::ResizeEdge) {

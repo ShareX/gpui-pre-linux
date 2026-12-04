@@ -58,6 +58,8 @@ use crate::linux::{
 };
 use crate::linux::{LinuxCommon, LinuxKeyboardLayout, X11Window, modifiers_from_xinput_info};
 use crate::linux::external_drop::{self, DropWindow, ExternalDropEvent}; // ShareX patch: #436
+use crate::linux::file_drag::{self, DragActions, OnEnd}; // ShareX patch: #422
+use super::drag_source::{self, Action, Keys, Out as DragOut, Target as DragTarget, XdndSource}; // ShareX patch: #422
 
 use gpui::{
     AnyWindowHandle, Bounds, ClipboardItem, CursorStyle, FileDropEvent, FrameRequestSource,
@@ -254,7 +256,22 @@ struct ScrollAxisState {
     scroll_value: Option<f32>,
 }
 
+// ShareX patch: #422
+/// A drag of files out of one of this client's windows ([`file_drag::start`]).
+pub(crate) struct OutboundDrag {
+    source: XdndSource,
+    /// The window the drag comes from, which owns `XdndSelection` and gets the target's messages.
+    window: xproto::Window,
+    /// The files, as `text/uri-list`.
+    data: Vec<u8>,
+    on_end: Option<OnEnd>,
+    /// Which timer is current: a newer one makes older ones do nothing.
+    timer: u64,
+}
+
 pub struct X11ClientState {
+    /// A drag of files out of a window, while it lasts. // ShareX patch: #422
+    pub(crate) drag_source: Option<OutboundDrag>, // ShareX patch: #422
     /// A weak pointer to this state, for event-loop callbacks registered by its methods.
     this: X11ClientStatePtr,
     pub(crate) loop_handle: LoopHandle<'static, ()>,
@@ -355,6 +372,13 @@ impl X11ClientStatePtr {
             state.xdnd_state = Xdnd::default(); // ShareX patch: #436
         } // ShareX patch: #436
         xdnd_forget_window(x_window); // ShareX patch: #436
+        // A drag of files out of the closing window is over: its target hears it left. // ShareX patch: #422
+        let drag_closing = state.drag_source.as_ref().is_some_and(|d| d.window == x_window); // ShareX patch: #422
+        drop(state); // ShareX patch: #422
+        if drag_closing { // ShareX patch: #422
+            let out = client.with_drag(|d| d.timed_out()); // ShareX patch: #422
+            client.apply_drag(out); // ShareX patch: #422
+        } // ShareX patch: #422
     }
 
     pub fn update_ime_position(&self, bounds: Bounds<Pixels>) {
@@ -637,6 +661,7 @@ impl X11Connection {
                 clipboard,
                 clipboard_item: None,
                 xdnd_state: Xdnd::default(),
+                drag_source: None, // ShareX patch: #422
             })
         })));
         // From here on, `Drop` removes whatever was registered if a later step fails.
@@ -658,6 +683,14 @@ impl X11Client {
     ) -> anyhow::Result<()> {
         let this = self.0.borrow().this.clone();
         let xcb_connection = self.0.borrow().xcb_connection.clone();
+        // Dragging files out of a window. // ShareX patch: #422
+        file_drag::register({ // ShareX patch: #422
+            let this = this.clone(); // ShareX patch: #422
+            move |window, paths, actions, on_end| { // ShareX patch: #422
+                let DropWindow::X11(window) = window else { return false }; // ShareX patch: #422
+                this.get_client().is_some_and(|client| client.start_file_drag(window, paths, actions, on_end)) // ShareX patch: #422
+            } // ShareX patch: #422
+        }); // ShareX patch: #422
 
         // Safety: Safe if xcb::Connection always returns a valid fd
         let fd = unsafe { FdWrapper::new(Rc::clone(&xcb_connection)) };
@@ -1144,6 +1177,264 @@ impl X11Client {
         Some(())
     }
 
+    // ShareX patch: #422
+    /// Starts dragging `paths` out of `window` ([`file_drag::start`]): `window` owns `XdndSelection` and lists
+    /// `text/uri-list` in its `XdndTypeList`, and the drag rides the implicit grab of the press that is still held.
+    fn start_file_drag(&self, window: xproto::Window, paths: &[std::path::PathBuf], actions: DragActions, on_end: OnEnd) -> bool {
+        let data = drag_source::uri_list(paths);
+        let mut state = self.0.borrow_mut();
+        if data.is_empty() || state.drag_source.is_some() || !state.windows.contains_key(&window) {
+            return false;
+        }
+        // The left button must still be down: its implicit grab sends the pointer to `window` wherever it goes.
+        let pressed = get_reply(|| "Failed to query the pointer", state.xcb_connection.query_pointer(window))
+            .log_err()
+            .is_some_and(|reply| u16::from(reply.mask) & u16::from(xproto::KeyButMask::BUTTON1) != 0);
+        if !pressed {
+            return false;
+        }
+        let atoms = state.atoms;
+        let owned = check_reply(
+            || "Failed to own the drag selection",
+            state.xcb_connection.set_selection_owner(window, atoms.XdndSelection, x11rb::CURRENT_TIME),
+        )
+        .log_err()
+        .is_some();
+        if !owned {
+            return false;
+        }
+        check_reply(
+            || "Failed to set XdndTypeList",
+            state.xcb_connection.change_property32(xproto::PropMode::REPLACE, window, atoms.XdndTypeList, AtomEnum::ATOM, &[atoms.TextUriList]),
+        )
+        .log_err();
+        state.drag_source = Some(OutboundDrag { source: XdndSource::new(actions), window, data, on_end: Some(on_end), timer: 0 });
+        drag_set_cursor(&mut state, window, CursorStyle::DragCopy);
+        state.xcb_connection.flush().log_err();
+        log::debug!("X11 file drag started from {window}");
+        true
+    }
+
+    // ShareX patch: #422
+    /// While a drag of files out of a window lasts, the pointer events its grab brings, the target's `XdndStatus` and
+    /// `XdndFinished`, and requests for its data are the drag's: `None` when the event was taken. Requests for
+    /// `XdndSelection` with no drag are refused.
+    fn file_drag_event(&self, event: Event) -> Option<Event> {
+        let state = self.0.borrow();
+        let atoms = state.atoms;
+        if let Event::SelectionRequest(request) = &event {
+            if request.selection == atoms.XdndSelection {
+                let request = *request;
+                drop(state);
+                self.answer_drag_request(request);
+                return None;
+            }
+            return Some(event);
+        }
+        let Some(drag) = state.drag_source.as_ref() else { return Some(event) };
+        let source_window = drag.window;
+        let root = state.xcb_connection.setup().roots[state.x_root_index].root;
+        drop(state);
+        let keys = |mods: xinput::ModifierInfo| {
+            let m = modifiers_from_xinput_info(mods);
+            Keys { control: m.control, shift: m.shift, alt: m.alt }
+        };
+        let fixed = |v: i32| (v >> 16) as i16;
+        let out = match &event {
+            Event::XinputMotion(e) => {
+                let position = (fixed(e.root_x), fixed(e.root_y));
+                if !self.0.borrow().drag_source.as_ref().is_some_and(|d| d.source.follows_pointer()) {
+                    return None;
+                }
+                let target = self.drag_target(root, position, source_window);
+                self.with_drag(|d| d.moved(target, position, e.time, keys(e.mods)))
+            }
+            Event::XinputButtonPress(_) => return None,
+            // Only the left button's release drops; the wheel and the other buttons are the drag's too.
+            Event::XinputButtonRelease(e) if e.detail == 1 => self.with_drag(|d| d.released(e.time)),
+            Event::XinputButtonRelease(_) => return None,
+            Event::ClientMessage(e) if e.window == source_window && e.type_ == atoms.XdndStatus => {
+                let [target, flags, _, _, action] = e.data.as_data32();
+                let action = [
+                    (atoms.XdndActionCopy, Action::Copy),
+                    (atoms.XdndActionMove, Action::Move),
+                    (atoms.XdndActionLink, Action::Link),
+                ]
+                .into_iter()
+                .find(|(atom, _)| *atom == action)
+                .map(|(_, a)| a);
+                self.with_drag(|d| d.status(target, flags & 1 == 1, action))
+            }
+            Event::ClientMessage(e) if e.window == source_window && e.type_ == atoms.XdndFinished => {
+                let [target, flags, _, _, _] = e.data.as_data32();
+                self.with_drag(|d| d.finished(target, flags & 1 == 1))
+            }
+            _ => return Some(event),
+        };
+        self.apply_drag(out);
+        None
+    }
+
+    // ShareX patch: #422
+    fn with_drag(&self, f: impl FnOnce(&mut XdndSource) -> Vec<DragOut>) -> Vec<DragOut> {
+        self.0.borrow_mut().drag_source.as_mut().map(|d| f(&mut d.source)).unwrap_or_default()
+    }
+
+    // ShareX patch: #422
+    /// Sends what the drag's protocol asks for, and ends the drag when it is over.
+    fn apply_drag(&self, out: Vec<DragOut>) {
+        let mut state = self.0.borrow_mut();
+        let Some(source) = state.drag_source.as_ref().map(|d| d.window) else { return };
+        let atoms = state.atoms;
+        let mut ended = None;
+        for out in out {
+            let message = match out {
+                DragOut::Enter(t) => {
+                    log::debug!("X11 file drag entered {t:?}");
+                    Some((t, atoms.XdndEnter, [source, t.version << 24, atoms.TextUriList, 0, 0]))
+                }
+                DragOut::Position { target: t, root, time, action } => {
+                    let action = match action {
+                        Some(drag_source::Action::Copy) => atoms.XdndActionCopy,
+                        Some(drag_source::Action::Move) => atoms.XdndActionMove,
+                        Some(drag_source::Action::Link) => atoms.XdndActionLink,
+                        None => x11rb::NONE,
+                    };
+                    let root = ((root.0 as u16 as u32) << 16) | root.1 as u16 as u32;
+                    Some((t, atoms.XdndPosition, [source, 0, root, time, action]))
+                }
+                DragOut::Leave(t) => Some((t, atoms.XdndLeave, [source, 0, 0, 0, 0])),
+                DragOut::Drop { target: t, time } => Some((t, atoms.XdndDrop, [source, 0, time, 0, 0])),
+                DragOut::StartTimer => {
+                    drag_start_timer(&mut state);
+                    None
+                }
+                DragOut::Done(taken) => {
+                    ended = Some(taken);
+                    None
+                }
+            };
+            if let Some((target, type_, data)) = message {
+                let event = ClientMessageEvent {
+                    format: 32,
+                    window: target.message_window,
+                    type_,
+                    data: ClientMessageData::from(data),
+                    sequence: 0,
+                    response_type: xproto::CLIENT_MESSAGE_EVENT,
+                };
+                check_reply(
+                    || "Failed to send an XDnD message",
+                    state.xcb_connection.send_event(false, target.message_window, EventMask::NO_EVENT, event),
+                )
+                .log_err();
+            }
+        }
+        // The cursor tells whether the target under the pointer takes the drop.
+        if let Some(drag) = state.drag_source.as_ref().filter(|d| d.source.follows_pointer()) {
+            let style = if drag.source.allows_drop() { CursorStyle::DragCopy } else { CursorStyle::OperationNotAllowed };
+            let window = drag.window;
+            drag_set_cursor(&mut state, window, style);
+        }
+        let on_end = ended.and_then(|_| {
+            let drag = state.drag_source.take()?;
+            let owner = get_reply(|| "Failed to get the drag selection's owner", state.xcb_connection.get_selection_owner(atoms.XdndSelection))
+                .log_err()
+                .map(|r| r.owner);
+            if owner == Some(drag.window) {
+                check_reply(
+                    || "Failed to give up the drag selection",
+                    state.xcb_connection.set_selection_owner(x11rb::NONE, atoms.XdndSelection, x11rb::CURRENT_TIME),
+                )
+                .log_err();
+            }
+            check_reply(|| "Failed to delete XdndTypeList", state.xcb_connection.delete_property(drag.window, atoms.XdndTypeList)).log_err();
+            drag_set_cursor(&mut state, drag.window, CursorStyle::Arrow);
+            drag.on_end
+        });
+        state.xcb_connection.flush().log_err();
+        drop(state);
+        if let (Some(on_end), Some(taken)) = (on_end, ended) {
+            log::debug!("X11 file drag over: taken {taken}");
+            on_end(taken);
+        }
+    }
+
+    // ShareX patch: #422
+    /// The window under `position` (root coordinates) that takes XDND drops: the first one from the root down that has
+    /// `XdndAware`, itself or through its `XdndProxy` (Avalonia's `FindXdndTarget`).
+    fn drag_target(&self, root: xproto::Window, position: (i16, i16), _source: xproto::Window) -> Option<DragTarget> {
+        let state = self.0.borrow();
+        let conn = &state.xcb_connection;
+        let atoms = state.atoms;
+        let window_property = |window: u32, property: u32, type_: u32| {
+            get_reply(|| "Failed to read an XDnD property", conn.get_property(false, window, property, type_, 0, 1))
+                .ok()
+                .and_then(|reply| reply.value32().and_then(|mut v| v.next()))
+        };
+        let mut current = root;
+        for _ in 0..64 {
+            let proxy = window_property(current, atoms.XdndProxy, AtomEnum::WINDOW.into())
+                .filter(|&proxy| proxy != 0 && window_property(proxy, atoms.XdndProxy, AtomEnum::WINDOW.into()) == Some(proxy));
+            let message_window = proxy.unwrap_or(current);
+            // Any type: GPUI's own windows set it as the atom named `XA_ATOM`, not `ATOM`.
+            if let Some(version) = window_property(message_window, atoms.XdndAware, AtomEnum::ANY.into())
+                && (drag_source::MIN_XDND_VERSION..=255).contains(&version)
+            {
+                return Some(DragTarget { window: current, message_window, version: version.min(drag_source::XDND_VERSION) });
+            }
+            let child = get_reply(|| "Failed to translate coordinates", conn.translate_coordinates(root, current, position.0, position.1))
+                .ok()?
+                .child;
+            if child == x11rb::NONE {
+                return None;
+            }
+            current = child;
+        }
+        None
+    }
+
+    // ShareX patch: #422
+    /// Answers a request for `XdndSelection`: the drag's files as `text/uri-list`, or the types it has (`TARGETS`).
+    /// Anything else, or a request with no drag, is refused.
+    fn answer_drag_request(&self, request: xproto::SelectionRequestEvent) {
+        let state = self.0.borrow();
+        let atoms = state.atoms;
+        let conn = &state.xcb_connection;
+        let property = if request.property == x11rb::NONE { request.target } else { request.property };
+        let drag = state.drag_source.as_ref().filter(|d| d.window == request.owner);
+        let answered = match drag {
+            Some(drag) if request.target == atoms.TextUriList => check_reply(
+                || "Failed to answer a drag data request",
+                conn.change_property8(xproto::PropMode::REPLACE, request.requestor, property, atoms.TextUriList, &drag.data),
+            )
+            .log_err()
+            .is_some(),
+            Some(_) if request.target == atoms.TARGETS => check_reply(
+                || "Failed to answer a drag targets request",
+                conn.change_property32(xproto::PropMode::REPLACE, request.requestor, property, AtomEnum::ATOM, &[atoms.TARGETS, atoms.TextUriList]),
+            )
+            .log_err()
+            .is_some(),
+            _ => false,
+        };
+        let notify = xproto::SelectionNotifyEvent {
+            response_type: xproto::SELECTION_NOTIFY_EVENT,
+            sequence: 0,
+            time: request.time,
+            requestor: request.requestor,
+            selection: request.selection,
+            target: request.target,
+            property: if answered { property } else { x11rb::NONE },
+        };
+        check_reply(
+            || "Failed to send a drag selection notify",
+            conn.send_event(false, request.requestor, EventMask::NO_EVENT, notify),
+        )
+        .log_err();
+        conn.flush().log_err();
+    }
+
     pub(crate) fn get_window(&self, win: xproto::Window) -> Option<X11WindowStatePtr> {
         let state = self.0.borrow();
         state
@@ -1153,6 +1444,8 @@ impl X11Client {
     }
 
     fn handle_event(&self, event: Event) -> Option<()> {
+        // A drag of files out of a window takes the pointer, the target's answers and its data requests. // ShareX patch: #422
+        let Some(event) = self.file_drag_event(event) else { return Some(()) }; // ShareX patch: #422
         match event {
             Event::UnmapNotify(event) => {
                 let mut state = self.0.borrow_mut();
@@ -2995,6 +3288,47 @@ fn xdnd_release_property(property: u32) {
             p.waiting = None;
         }
     })
+}
+
+// ShareX patch: #422
+/// How long a drag of files out of a window waits for the target's `XdndStatus` or `XdndFinished`.
+const DRAG_SOURCE_TIMEOUT: Duration = Duration::from_secs(5);
+
+// ShareX patch: #422
+/// (Re)starts the drag's timer: when it runs out before a newer one starts, the drag gives up.
+fn drag_start_timer(state: &mut X11ClientState) {
+    let Some(drag) = state.drag_source.as_mut() else { return };
+    drag.timer += 1;
+    let (this, timer, window) = (state.this.clone(), drag.timer, drag.window);
+    state
+        .loop_handle
+        .insert_source(calloop::timer::Timer::from_duration(DRAG_SOURCE_TIMEOUT), move |_, (), _| {
+            if let Some(client) = this.get_client() {
+                let current = client.0.borrow().drag_source.as_ref().is_some_and(|d| d.timer == timer && d.window == window);
+                if current {
+                    log::warn!("a drag of files out of a window got no answer: it is cancelled");
+                    let out = client.with_drag(|d| d.timed_out());
+                    client.apply_drag(out);
+                }
+            }
+            calloop::timer::TimeoutAction::Drop
+        })
+        .log_err();
+}
+
+// ShareX patch: #422
+/// Shows `style` as the pointer over `window`, which the drag's grab shows wherever the pointer is.
+fn drag_set_cursor(state: &mut X11ClientState, window: xproto::Window, style: CursorStyle) {
+    if state.cursor_styles.get(&window) == Some(&style) {
+        return;
+    }
+    let Some(cursor) = state.get_cursor_icon(style) else { return };
+    state.cursor_styles.insert(window, style);
+    check_reply(
+        || "Failed to set the drag cursor",
+        state.xcb_connection.change_window_attributes(window, &ChangeWindowAttributesAux { cursor: Some(cursor), ..Default::default() }),
+    )
+    .log_err();
 }
 
 fn xdnd_send_finished(

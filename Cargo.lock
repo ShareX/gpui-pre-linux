@@ -2049,7 +2049,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-pre-linux"
-version = "0.3.15+sharex.2"
+version = "0.3.15+sharex.3"
 dependencies = [
  "accesskit",
  "accesskit_unix",

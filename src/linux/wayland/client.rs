@@ -668,7 +668,8 @@ fn wayland_file_drag(
     let Some(rc) = client.0.upgrade() else { return false };
     let surface = {
         let state = rc.borrow();
-        if state.external_drag.is_some() {
+        // The drag needs the press that is still held; a compositor ignores it otherwise.
+        if state.external_drag.is_some() || state.button_pressed != Some(MouseButton::Left) {
             return false;
         }
         state.windows.values().map(|w| w.surface()).find(|s| s.id().as_ptr() as usize == surface)
@@ -2765,6 +2766,17 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     }
                     wl_pointer::ButtonState::Released => {
                         state.button_pressed = None;
+                        // A release reaches the window only when no drag holds the pointer: a compositor ignores // ShareX patch: #422
+                        // `start_drag` once the button is up, and the app's drag would wait forever. It is over. // ShareX patch: #422
+                        if state.external_drag.as_ref().is_some_and(|d| d.on_end.is_some()) { // ShareX patch: #422
+                            let mut drag = state.external_drag.take().unwrap(); // ShareX patch: #422
+                            drag.source.destroy(); // ShareX patch: #422
+                            let on_end = drag.on_end.take().unwrap(); // ShareX patch: #422
+                            drop(state); // ShareX patch: #422
+                            log::debug!("Wayland file drag not started: the button came up first"); // ShareX patch: #422
+                            on_end(false); // ShareX patch: #422
+                            state = client.borrow_mut(); // ShareX patch: #422
+                        } // ShareX patch: #422
 
                         if let Some(window) = state.mouse_focused_window.clone() {
                             let input = PlatformInput::MouseUp(MouseUpEvent {

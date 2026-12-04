@@ -70,6 +70,14 @@ pub(crate) struct Target {
     pub version: u32,
 }
 
+impl Target {
+    /// Whether a message naming `window` comes from this target: the window itself, or its proxy, which some
+    /// toolkits name instead.
+    fn names(&self, window: u32) -> bool {
+        window == self.window || window == self.message_window
+    }
+}
+
 /// A message for the X connection to send, or the end of the drag.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Out {
@@ -198,14 +206,15 @@ impl XdndSource {
         }
     }
 
-    /// `XdndStatus` from `window`: whether it accepts the drop, and with an action.
-    pub(crate) fn status(&mut self, window: u32, accepted: bool, has_action: bool) -> Vec<Out> {
+    /// `XdndStatus` naming `window` (the target, or its proxy): whether it accepts the drop, and with which action.
+    /// An action the app doesn't allow, or one this source doesn't know, refuses it.
+    pub(crate) fn status(&mut self, window: u32, accepted: bool, action: Option<Action>) -> Vec<Out> {
         let Some(target) = self.target else { return Vec::new() };
-        if self.done || self.dropped || window != target.window || !self.waiting_status {
+        if self.done || self.dropped || !target.names(window) || !self.waiting_status {
             return Vec::new();
         }
         self.waiting_status = false;
-        self.allows_drop = accepted && has_action;
+        self.allows_drop = accepted && action.is_some_and(|a| self.actions.allows(a));
         if let Some(time) = self.pending_drop.take() {
             return self.drop_or_leave(target, time);
         }
@@ -218,7 +227,7 @@ impl XdndSource {
     /// `XdndFinished` from `window`. Before version 5 it carries no result: the drop counts as taken.
     pub(crate) fn finished(&mut self, window: u32, accepted: bool) -> Vec<Out> {
         let Some(target) = self.target else { return Vec::new() };
-        if self.done || !self.dropped || window != target.window {
+        if self.done || !self.dropped || !target.names(window) {
             return Vec::new();
         }
         self.finish(target.version < 5 || accepted)
@@ -282,14 +291,28 @@ mod tests {
     }
 
     #[test]
+    fn a_status_or_finished_from_the_proxy_counts_and_a_disallowed_action_refuses() {
+        let mut s = XdndSource::new(DragActions::Copy);
+        s.moved(Some(B), (1, 0), 100, NO_KEYS);
+        // Move wasn't allowed: the target can't take the drop with it.
+        s.status(B.message_window, true, Some(Action::Move));
+        assert!(!s.allows_drop());
+        s.moved(Some(B), (2, 0), 101, NO_KEYS);
+        s.status(B.message_window, true, Some(Action::Copy));
+        assert!(s.allows_drop(), "the proxy's status counts");
+        assert_eq!(s.released(150), [Out::Drop { target: B, time: 150 }, Out::StartTimer]);
+        assert_eq!(s.finished(B.message_window, true), [Out::Done(true)]);
+    }
+
+    #[test]
     fn a_drop_on_an_accepting_target() {
         let mut s = XdndSource::new(DragActions::Copy);
         assert_eq!(s.moved(Some(A), (1, 0), 100, NO_KEYS), [Out::Enter(A), position(A, 1, 100), Out::StartTimer]);
         // One position at a time: the next waits for the status, and only the newest goes out.
         assert!(s.moved(Some(A), (2, 0), 101, NO_KEYS).is_empty());
         assert!(s.moved(Some(A), (3, 0), 102, NO_KEYS).is_empty());
-        assert_eq!(s.status(A.window, true, true), [position(A, 3, 102), Out::StartTimer]);
-        assert!(s.status(A.window, true, true).is_empty());
+        assert_eq!(s.status(A.window, true, Some(Action::Copy)), [position(A, 3, 102), Out::StartTimer]);
+        assert!(s.status(A.window, true, Some(Action::Copy)).is_empty());
         assert_eq!(s.released(200), [Out::Drop { target: A, time: 200 }, Out::StartTimer]);
         assert!(s.moved(Some(B), (9, 0), 201, NO_KEYS).is_empty(), "after the drop the pointer doesn't matter");
         assert!(s.finished(B.window, true).is_empty(), "only the target finishes it");
@@ -302,18 +325,18 @@ mod tests {
         let mut s = XdndSource::new(DragActions::Copy);
         s.moved(Some(A), (1, 0), 100, NO_KEYS);
         assert!(s.released(150).is_empty());
-        assert_eq!(s.status(A.window, true, true), [Out::Drop { target: A, time: 150 }, Out::StartTimer]);
+        assert_eq!(s.status(A.window, true, Some(Action::Copy)), [Out::Drop { target: A, time: 150 }, Out::StartTimer]);
         let mut s = XdndSource::new(DragActions::Copy);
         s.moved(Some(A), (1, 0), 100, NO_KEYS);
         s.released(150);
-        assert_eq!(s.status(A.window, false, false), [Out::Leave(A), Out::Done(false)]);
+        assert_eq!(s.status(A.window, false, None), [Out::Leave(A), Out::Done(false)]);
     }
 
     #[test]
     fn a_refusing_target_gets_a_leave_on_release() {
         let mut s = XdndSource::new(DragActions::Copy);
         s.moved(Some(A), (1, 0), 100, NO_KEYS);
-        s.status(A.window, true, false);
+        s.status(A.window, true, None);
         assert_eq!(s.released(150), [Out::Leave(A), Out::Done(false)]);
     }
 
@@ -322,7 +345,7 @@ mod tests {
         let mut s = XdndSource::new(DragActions::Copy);
         s.moved(Some(A), (1, 0), 100, NO_KEYS);
         assert_eq!(s.moved(Some(B), (5, 0), 110, NO_KEYS), [Out::Leave(A), Out::Enter(B), position(B, 5, 110), Out::StartTimer]);
-        assert!(s.status(A.window, true, true).is_empty(), "a status from the old target is ignored");
+        assert!(s.status(A.window, true, Some(Action::Copy)).is_empty(), "a status from the old target is ignored");
         assert_eq!(s.moved(None, (7, 0), 120, NO_KEYS), [Out::Leave(B)]);
         assert_eq!(s.released(130), [Out::Done(false)], "released over no target");
     }
@@ -335,7 +358,7 @@ mod tests {
         assert!(s.timed_out().is_empty());
         let mut s = XdndSource::new(DragActions::Copy);
         s.moved(Some(A), (1, 0), 100, NO_KEYS);
-        s.status(A.window, true, true);
+        s.status(A.window, true, Some(Action::Copy));
         s.released(150);
         assert_eq!(s.timed_out(), [Out::Done(false)], "no XdndFinished: no leave after a drop");
     }
@@ -344,7 +367,7 @@ mod tests {
     fn finished_before_version_5_counts_as_taken() {
         let mut s = XdndSource::new(DragActions::Copy);
         s.moved(Some(B), (1, 0), 100, NO_KEYS);
-        s.status(B.window, true, true);
+        s.status(B.window, true, Some(Action::Copy));
         s.released(150);
         assert_eq!(s.finished(B.window, false), [Out::Done(true)]);
     }

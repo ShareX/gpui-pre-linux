@@ -14,6 +14,11 @@
 //! can't be read (the source failed, took over 5 seconds or sent over 64 MiB), the handler hears nothing and the drop
 //! is refused. (ShareX patch: #254: data sent in parts on X11, `INCR`, is read.)
 //!
+//! ShareX patch: #1255: an app that wants a second type as well, such as an image dragged from a browser with its link,
+//! names it with [`set_handler_with_extra`]. The drag is still taken only for one of the handler's own types; the first
+//! extra type it offers is read after that one, and comes with it (`extra`). When the extra type can't be read, the
+//! drag comes without it.
+//!
 //! The handler runs on the main thread, inside the platform's event dispatch, so it must not call back into GPUI;
 //! queue the event and handle it from a task.
 
@@ -34,8 +39,9 @@ pub enum DropWindow {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExternalDropEvent {
     /// The drag came over the window. `data` is what it carries as `mime_type`, the first of the handler's types it
-    /// offers.
-    Entered { position: Point<Pixels>, mime_type: String, data: Vec<u8> },
+    /// offers. `extra` is the first of the handler's extra types it offers, with its data, when it could be read and
+    /// isn't empty.
+    Entered { position: Point<Pixels>, mime_type: String, data: Vec<u8>, extra: Option<(String, Vec<u8>)> }, // ShareX patch: #1255 (extra)
     /// The pointer moved over the window.
     Moved { position: Point<Pixels> },
     /// The drag left the window or was cancelled.
@@ -49,6 +55,7 @@ type Accepts = Rc<dyn Fn(DropWindow) -> bool>;
 
 struct Handler {
     mime_types: Vec<String>,
+    extra_types: Vec<String>, // ShareX patch: #1255
     accepts: Accepts,
     callback: Callback,
 }
@@ -65,7 +72,20 @@ pub fn set_handler(
     accepts: impl Fn(DropWindow) -> bool + 'static,
     handler: impl Fn(DropWindow, ExternalDropEvent) + 'static,
 ) {
-    HANDLER.set(Some(Handler { mime_types, accepts: Rc::new(accepts), callback: Rc::new(handler) }));
+    set_handler_with_extra(mime_types, Vec::new(), accepts, handler); // ShareX patch: #1255
+}
+
+// ShareX patch: #1255
+/// [`set_handler`], and reads the first of `extra_types` (in the order the app prefers them) the drag offers as well,
+/// after the handler's type: [`ExternalDropEvent::Entered`] has it as `extra`. A drag that offers only extra types is
+/// not taken.
+pub fn set_handler_with_extra(
+    mime_types: Vec<String>,
+    extra_types: Vec<String>,
+    accepts: impl Fn(DropWindow) -> bool + 'static,
+    handler: impl Fn(DropWindow, ExternalDropEvent) + 'static,
+) {
+    HANDLER.set(Some(Handler { mime_types, extra_types, accepts: Rc::new(accepts), callback: Rc::new(handler) }));
 }
 
 /// Gives such drags back to GPUI, which ignores them.
@@ -75,12 +95,21 @@ pub fn clear_handler() {
 
 /// The handler's types when it takes drags over `window`, in the order it prefers them; empty otherwise. Call it with
 /// no platform borrow held: it calls the app's `accepts`.
-pub(crate) fn wanted_types(window: DropWindow) -> Vec<String> {
-    let Some((mime_types, accepts)) = HANDLER.with_borrow(|h| h.as_ref().map(|h| (h.mime_types.clone(), h.accepts.clone())))
+///
+/// ShareX patch: #1255: with its extra types, the second list (empty when it takes no drags over `window`).
+pub(crate) fn wanted_types(window: DropWindow) -> (Vec<String>, Vec<String>) {
+    let Some((mime_types, extra_types, accepts)) =
+        HANDLER.with_borrow(|h| h.as_ref().map(|h| (h.mime_types.clone(), h.extra_types.clone(), h.accepts.clone())))
     else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
-    if accepts(window) { mime_types } else { Vec::new() }
+    if accepts(window) { (mime_types, extra_types) } else { (Vec::new(), Vec::new()) }
+}
+
+// ShareX patch: #1255
+/// The first of `wanted` that `offered` has.
+pub(crate) fn first_offered(wanted: &[String], offered: &[String]) -> Option<String> {
+    wanted.iter().find(|t| offered.contains(t)).cloned()
 }
 
 /// Hands an event to the handler, if there is one. The handler is called with no borrow held.
@@ -108,21 +137,38 @@ mod tests {
     fn the_first_wanted_type_offered_wins() {
         let w = DropWindow::Wayland(1);
         clear_handler();
-        assert!(wanted_types(w).is_empty());
+        assert!(wanted_types(w).0.is_empty());
         let types = vec!["text/plain;charset=utf-8".into(), "UTF8_STRING".into(), "text/plain".into()];
         set_handler(types, |w| w == DropWindow::Wayland(1), |_, _| {});
         let offered = |t: &str| t == "text/plain" || t == "UTF8_STRING";
-        assert_eq!(wanted_types(w).into_iter().find(|t| offered(t)), Some("UTF8_STRING".into()));
-        assert!(!wanted_types(w).iter().any(|t| t == "image/png"));
+        assert_eq!(wanted_types(w).0.into_iter().find(|t| offered(t)), Some("UTF8_STRING".into()));
+        assert!(!wanted_types(w).0.iter().any(|t| t == "image/png"));
+        assert!(wanted_types(w).1.is_empty());
         clear_handler();
     }
 
     #[test]
     fn only_windows_the_handler_accepts_take_drags() {
         set_handler(vec!["text/plain".into()], |w| w == DropWindow::X11(7), |_, _| {});
-        assert_eq!(wanted_types(DropWindow::X11(7)), ["text/plain"]);
-        assert!(wanted_types(DropWindow::X11(8)).is_empty());
+        assert_eq!(wanted_types(DropWindow::X11(7)).0, ["text/plain"]);
+        assert!(wanted_types(DropWindow::X11(8)).0.is_empty());
         clear_handler();
+    }
+
+    // ShareX patch: #1255
+    #[test]
+    fn extra_types_come_with_the_handler_and_in_its_order() {
+        let types = vec!["text/plain".to_string()];
+        let extra = vec!["image/png".to_string(), "image/jpeg".to_string()];
+        set_handler_with_extra(types.clone(), extra.clone(), |w| w == DropWindow::X11(7), |_, _| {});
+        assert_eq!(wanted_types(DropWindow::X11(7)), (types, extra.clone()));
+        assert_eq!(wanted_types(DropWindow::X11(8)), (vec![], vec![]));
+        let offered = ["image/jpeg".to_string(), "text/plain".into(), "image/png".into()];
+        assert_eq!(first_offered(&extra, &offered).as_deref(), Some("image/png"));
+        assert_eq!(first_offered(&extra, &offered[..2]).as_deref(), Some("image/jpeg"));
+        assert_eq!(first_offered(&extra, &offered[1..2]), None);
+        clear_handler();
+        assert_eq!(wanted_types(DropWindow::X11(7)), (vec![], vec![]));
     }
 
     #[test]

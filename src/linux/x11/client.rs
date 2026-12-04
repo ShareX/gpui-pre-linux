@@ -59,7 +59,7 @@ use crate::linux::{
 use crate::linux::{LinuxCommon, LinuxKeyboardLayout, X11Window, modifiers_from_xinput_info};
 use crate::linux::external_drop::{self, DropWindow, ExternalDropEvent}; // ShareX patch: #436
 use crate::linux::file_drag::{self, DragActions, OnEnd}; // ShareX patch: #422
-use super::drag_source::{self, Keys, Out as DragOut, Target as DragTarget, XdndSource}; // ShareX patch: #422
+use super::drag_source::{self, Action, Keys, Out as DragOut, Target as DragTarget, XdndSource}; // ShareX patch: #422
 
 use gpui::{
     AnyWindowHandle, Bounds, ClipboardItem, CursorStyle, FileDropEvent, FrameRequestSource,
@@ -1250,10 +1250,20 @@ impl X11Client {
                 self.with_drag(|d| d.moved(target, position, e.time, keys(e.mods)))
             }
             Event::XinputButtonPress(_) => return None,
-            Event::XinputButtonRelease(e) => self.with_drag(|d| d.released(e.time)),
+            // Only the left button's release drops; the wheel and the other buttons are the drag's too.
+            Event::XinputButtonRelease(e) if e.detail == 1 => self.with_drag(|d| d.released(e.time)),
+            Event::XinputButtonRelease(_) => return None,
             Event::ClientMessage(e) if e.window == source_window && e.type_ == atoms.XdndStatus => {
                 let [target, flags, _, _, action] = e.data.as_data32();
-                self.with_drag(|d| d.status(target, flags & 1 == 1, action != x11rb::NONE))
+                let action = [
+                    (atoms.XdndActionCopy, Action::Copy),
+                    (atoms.XdndActionMove, Action::Move),
+                    (atoms.XdndActionLink, Action::Link),
+                ]
+                .into_iter()
+                .find(|(atom, _)| *atom == action)
+                .map(|(_, a)| a);
+                self.with_drag(|d| d.status(target, flags & 1 == 1, action))
             }
             Event::ClientMessage(e) if e.window == source_window && e.type_ == atoms.XdndFinished => {
                 let [target, flags, _, _, _] = e.data.as_data32();

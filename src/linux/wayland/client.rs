@@ -461,6 +461,8 @@ struct ExternalRead<DataOffer = wl_data_offer::WlDataOffer, Window = WaylandWind
     serial: u32,
     /// The first of the handler's types the drag offers.
     mime_type: String,
+    /// The first of the handler's extra types the drag offers, read with it. // ShareX patch: #1255
+    extra_type: Option<String>, // ShareX patch: #1255
     /// Where the pointer is, from `Enter` and `Motion`.
     position: Point<Pixels>,
     /// Where the drag was dropped, once it was: the drop waits for the data. Shared with the read's task, so the
@@ -573,6 +575,18 @@ fn read_external_drag(this: &WaylandClientStatePtr, state: &mut WaylandClientSta
         .borrow()
         .background_executor
         .spawn(async { read_fd_limited(fd, PIPE_READ_TIMEOUT, Some(DRAG_READ_DEADLINE), DRAG_READ_MAX) }); // ShareX patch: #254
+    // ShareX patch: #1255: the extra type through a second pipe, read at the same time and within the same limits.
+    // Without a pipe, the drag comes without it.
+    let extra_task = read.extra_type.clone().and_then(|t| Some((t, Pipe::new().log_err()?))).map(|(mime_type, pipe)| {
+        read.offer.receive(mime_type, unsafe { BorrowedFd::borrow_raw(pipe.write.as_raw_fd()) });
+        let fd = pipe.read;
+        drop(pipe.write);
+        state
+            .common
+            .borrow()
+            .background_executor
+            .spawn(async { read_fd_limited(fd, PIPE_READ_TIMEOUT, Some(DRAG_READ_DEADLINE), DRAG_READ_MAX) })
+    });
     let this = this.clone();
     state
         .common
@@ -581,6 +595,12 @@ fn read_external_drag(this: &WaylandClientStatePtr, state: &mut WaylandClientSta
         .clone()
         .spawn(async move {
             let data = read_task.await.inspect_err(|err| log::error!("error reading drag and drop pipe: {err:?}"));
+            // ShareX patch: #1255: without the extra type (failed or empty), the drag comes with the handler's type alone.
+            let extra = match extra_task {
+                Some(task) => task.await.inspect_err(|err| log::warn!("error reading a drag's extra type: {err:?}")).ok(),
+                None => None,
+            };
+            let extra = read.extra_type.clone().zip(extra.filter(|d| !d.is_empty()));
             let Some(client) = this.0.upgrade() else {
                 read.offer.destroy();
                 return;
@@ -601,7 +621,7 @@ fn read_external_drag(this: &WaylandClientStatePtr, state: &mut WaylandClientSta
                     read.offer.finish();
                     read.offer.destroy();
                     drop(state);
-                    external_drop::emit(window, ExternalDropEvent::Entered { position, mime_type: read.mime_type, data });
+                    external_drop::emit(window, ExternalDropEvent::Entered { position, mime_type: read.mime_type, data, extra }); // ShareX patch: #1255 (extra)
                     external_drop::emit(window, ExternalDropEvent::Dropped { position });
                 }
                 (Ok(data), None, Some(current)) => {
@@ -611,7 +631,7 @@ fn read_external_drag(this: &WaylandClientStatePtr, state: &mut WaylandClientSta
                     state.drag.position = position;
                     state.drag.external = true;
                     drop(state);
-                    external_drop::emit(window, ExternalDropEvent::Entered { position, mime_type: read.mime_type, data });
+                    external_drop::emit(window, ExternalDropEvent::Entered { position, mime_type: read.mime_type, data, extra }); // ShareX patch: #1255 (extra)
                 }
                 // The read failed, the drag left before it was dropped, or a newer drag is under way.
                 _ => read.offer.destroy(),
@@ -3032,7 +3052,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
         // The external drop handler's types for the window a drag comes over, asked with no borrow held. // ShareX patch: #436
         let wanted_types = match &event { // ShareX patch: #436
             wl_data_device::Event::Enter { surface, id: Some(_), .. } => external_drop::wanted_types(DropWindow::Wayland(surface.id().as_ptr() as usize)), // ShareX patch: #436
-            _ => Vec::new(), // ShareX patch: #436
+            _ => Default::default(), // ShareX patch: #436, #1255 (with the extra types)
         }; // ShareX patch: #436
         let client = this.get_client();
         let mut state = client.borrow_mut();
@@ -3083,8 +3103,9 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                     let offered: Vec<String> = state.data_offers.iter().find(|o| o.inner.id() == data_offer.id()).map(|o| o.mime_types().to_vec()).unwrap_or_default(); // ShareX patch: #436
                     let position = Point::new(x.into(), y.into()); // ShareX patch: #436
                     let dropped = Rc::new(std::cell::Cell::new(None)); // ShareX patch: #436
-                    let wanted = wanted_types.into_iter().find(|t| offered.contains(t)); // ShareX patch: #436
-                    state.drag.reading = wanted.map(|mime_type| ExternalRead { offer: data_offer.clone(), window: drag_window.clone(), serial, mime_type, position, dropped }); // ShareX patch: #436
+                    let wanted = external_drop::first_offered(&wanted_types.0, &offered); // ShareX patch: #436, #1255
+                    let extra_type = external_drop::first_offered(&wanted_types.1, &offered); // ShareX patch: #1255
+                    state.drag.reading = wanted.map(|mime_type| ExternalRead { offer: data_offer.clone(), window: drag_window.clone(), serial, mime_type, extra_type, position, dropped }); // ShareX patch: #436, #1255 (extra_type)
                     let external_read = state.drag.reading.clone(); // ShareX patch: #436
                     if external_read.is_some() { // ShareX patch: #436
                         state.data_offers.retain(|o| o.inner.id() != data_offer.id()); // ShareX patch: #436

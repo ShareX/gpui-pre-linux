@@ -176,6 +176,10 @@ pub struct Xdnd {
     property: u32, // ShareX patch: #436
     /// The answer sent in parts (`INCR`) being put together, with the `SelectionNotify` that started it. // ShareX patch: #254
     incr: Option<(xproto::SelectionNotifyEvent, XdndIncr)>, // ShareX patch: #254
+    /// The first of the handler's extra types the drag offers, as an atom: read after the handler's type. // ShareX patch: #1255
+    extra: Option<(u32, String)>, // ShareX patch: #1255
+    /// The handler's type, read, while the extra type is being read. // ShareX patch: #1255
+    read: Option<Vec<u8>>, // ShareX patch: #1255
 }
 
 // ShareX patch: #254
@@ -1138,11 +1142,24 @@ impl X11Client {
             return Some(());
         }
 
-        // The handler's type.
-        let Some(data) = data else {
-            xdnd_refuse(&mut state);
-            return Some(());
-        };
+        // The handler's type, then its extra type when the drag offers one. // ShareX patch: #1255
+        let (data, extra) = match state.xdnd_state.read.take() { // ShareX patch: #1255
+            // The extra type's answer: without it (refused, unreadable or empty), the drag comes with the handler's type alone. // ShareX patch: #1255
+            Some(read) => (read, data.filter(|d| !d.is_empty()).and_then(|d| state.xdnd_state.extra.clone().map(|e| (e.1, d)))), // ShareX patch: #1255
+            None => { // ShareX patch: #1255
+                let Some(data) = data else {
+                    xdnd_refuse(&mut state);
+                    return Some(());
+                };
+                if let Some((extra, _)) = state.xdnd_state.extra { // ShareX patch: #1255
+                    if xdnd_request(&mut state, event.requestor, extra, event.time) { // ShareX patch: #1255
+                        state.xdnd_state.read = Some(data); // ShareX patch: #1255
+                        return Some(()); // ShareX patch: #1255
+                    } // ShareX patch: #1255
+                } // ShareX patch: #1255
+                (data, None) // ShareX patch: #1255
+            } // ShareX patch: #1255
+        }; // ShareX patch: #1255
         let mime_type = state.xdnd_state.wanted.clone().map(|w| w.1).unwrap_or_default();
         state.xdnd_state.retrieved = true;
         state.xdnd_state.entered = true;
@@ -1153,7 +1170,7 @@ impl X11Client {
         }
         drop(state);
         let target = DropWindow::X11(event.requestor);
-        external_drop::emit(target, ExternalDropEvent::Entered { position, mime_type, data });
+        external_drop::emit(target, ExternalDropEvent::Entered { position, mime_type, data, extra }); // ShareX patch: #1255 (extra)
         if let Some(position) = pending_drop {
             external_drop::emit(target, ExternalDropEvent::Dropped { position });
         }
@@ -1457,7 +1474,7 @@ impl X11Client {
 
                 // The external drop handler's types for the window a drag comes over, asked with no borrow held. // ShareX patch: #436
                 let is_enter = event.type_ == self.0.borrow().atoms.XdndEnter; // ShareX patch: #436
-                let wanted_types = if is_enter { external_drop::wanted_types(DropWindow::X11(event.window)) } else { Vec::new() }; // ShareX patch: #436
+                let (wanted_types, extra_types) = if is_enter { external_drop::wanted_types(DropWindow::X11(event.window)) } else { Default::default() }; // ShareX patch: #436, #1255 (extra)
                 let mut state = self.0.borrow_mut();
                 if atom == state.atoms._NET_WM_SYNC_REQUEST {
                     window.state.borrow_mut().last_sync_counter =
@@ -1511,6 +1528,7 @@ impl X11Client {
                                 state.xdnd_state.external = true; // ShareX patch: #436
                             } // ShareX patch: #436
                             state.xdnd_state.target = event.window; // ShareX patch: #436
+                            state.xdnd_state.extra = xdnd_wanted_type(&state.xcb_connection, &offered, extra_types); // ShareX patch: #1255
                         } // ShareX patch: #436
                         state.xdnd_state.wanted = wanted; // ShareX patch: #436
                     } // ShareX patch: #436
@@ -1519,7 +1537,7 @@ impl X11Client {
                         state.xdnd_state.external = true; // ShareX patch: #254
                         state.xdnd_state.retrieved = true; // ShareX patch: #254
                     } // ShareX patch: #254
-                    log::debug!(target: "gpui_linux::external_drop", "X11 drag entered {}: handler type {:?}, external {}", event.window, state.xdnd_state.wanted, state.xdnd_state.external); // ShareX patch: #436
+                    log::debug!(target: "gpui_linux::external_drop", "X11 drag entered {}: handler type {:?}, extra {:?}, external {}", event.window, state.xdnd_state.wanted, state.xdnd_state.extra, state.xdnd_state.external); // ShareX patch: #436, #1255 (extra)
                     drop(state); // ShareX patch: #254
                     if let Some(exited) = exited { // ShareX patch: #436
                         external_drop::emit(exited, ExternalDropEvent::Exited); // ShareX patch: #436
@@ -3024,6 +3042,26 @@ fn xdnd_refuse(state: &mut X11ClientState) {
     }
 }
 
+// ShareX patch: #1255
+/// Asks the drag's source for its data as `type_`, into a property no earlier request waits on, as the drag's one
+/// outstanding request. Returns false when the request couldn't be made.
+fn xdnd_request(state: &mut X11ClientState, requestor: xproto::Window, type_: u32, time: u32) -> bool {
+    let property = xdnd_free_property(&state.xcb_connection, &state.atoms);
+    let converted = check_reply(
+        || "Failed to convert selection for drag and drop",
+        state.xcb_connection.convert_selection(requestor, state.atoms.XdndSelection, type_, property, time),
+    )
+    .log_err();
+    if converted.is_none() {
+        return false;
+    }
+    xdnd_reserve_property(property, (requestor, type_, time));
+    state.xdnd_state.drag_type = type_;
+    state.xdnd_state.requested = Some(time);
+    state.xdnd_state.property = property;
+    true
+}
+
 // ShareX patch: #436
 /// How long a drop waits for its data before it is refused.
 const XDND_DROP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -3040,6 +3078,19 @@ fn xdnd_refuse_later(state: &X11ClientState) {
                 let mut state = client.0.borrow_mut();
                 let x = &state.xdnd_state;
                 if x.pending_drop.is_some() && x.other_window == source && x.requested == requested {
+                    // ShareX patch: #1255: only the extra type is missing: the drop takes the handler's type alone.
+                    if x.read.is_some() {
+                        log::warn!("a dropped drag's extra type didn't come: the drop goes without it");
+                        let answer = xproto::SelectionNotifyEvent { requestor: x.target, time: requested.unwrap_or_default(), ..Default::default() };
+                        drop(state);
+                        let window = client.get_window(answer.requestor);
+                        let mut state = client.0.borrow_mut();
+                        match window {
+                            Some(window) => _ = client.xdnd_data(state, window, answer, None),
+                            None => xdnd_refuse(&mut state),
+                        }
+                        return calloop::timer::TimeoutAction::Drop;
+                    }
                     log::warn!("a dropped drag's data didn't come: the drop is refused");
                     xdnd_refuse(&mut state);
                 }

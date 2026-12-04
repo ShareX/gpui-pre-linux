@@ -92,7 +92,8 @@ use crate::linux::{
     DOUBLE_CLICK_INTERVAL, LinuxCommon, LinuxKeyboardLayout, PIPE_READ_TIMEOUT, SCROLL_LINES,
     capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state, is_within_click_distance,
     keystroke_from_xkb, keystroke_underlying_dead_key, modifiers_from_xkb, new_xkb_context,
-    open_uri_internal, read_fd_with_timeout, reveal_path_internal,
+    open_uri_internal, reveal_path_internal, // ShareX patch: #254 (read_fd_with_timeout: drags use read_fd_limited)
+    DRAG_READ_DEADLINE, DRAG_READ_MAX, read_fd_limited, // ShareX patch: #254
     wayland::{
         clipboard::{Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES},
         cursor::Cursor,
@@ -431,6 +432,21 @@ struct DragState<DataOffer = wl_data_offer::WlDataOffer, Window = WaylandWindowS
     external: bool, // ShareX patch: #436
     /// A drag the external drop handler may take, while its data is read. // ShareX patch: #436
     reading: Option<ExternalRead<DataOffer, Window>>, // ShareX patch: #436
+    /// A drag whose file list GPUI waits for: where the pointer is, and where it was dropped once it was. // ShareX patch: #254
+    file_read: Option<FileRead>, // ShareX patch: #254
+}
+
+// ShareX patch: #254
+/// A file drag whose file list is being read for GPUI, from `Enter` until the list has come. Upstream lost a drop
+/// that came before the list: GPUI had no drag to drop yet, and the list came after the drag was over.
+struct FileRead {
+    /// The drag's offer.
+    offer: wl_data_offer::WlDataOffer,
+    /// Where the pointer is, from `Enter` and `Motion`.
+    position: Point<Pixels>,
+    /// Where the drag was dropped, once it was: the drop waits for the list. Shared with the read's task, so the
+    /// `Leave` that follows a drop doesn't cancel it.
+    dropped: Rc<std::cell::Cell<Option<Point<Pixels>>>>,
 }
 
 // ShareX patch: #436
@@ -556,7 +572,7 @@ fn read_external_drag(this: &WaylandClientStatePtr, state: &mut WaylandClientSta
         .common
         .borrow()
         .background_executor
-        .spawn(async { read_fd_with_timeout(fd, PIPE_READ_TIMEOUT) });
+        .spawn(async { read_fd_limited(fd, PIPE_READ_TIMEOUT, Some(DRAG_READ_DEADLINE), DRAG_READ_MAX) }); // ShareX patch: #254
     let this = this.clone();
     state
         .common
@@ -1196,6 +1212,7 @@ impl WaylandConnection {
                 uri_read_generation: 0,
                 external: false, // ShareX patch: #436
                 reading: None, // ShareX patch: #436
+                file_read: None, // ShareX patch: #254
             },
             external_drag: None,
             click: ClickState {
@@ -3039,6 +3056,10 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                         return; // ShareX patch: #436
                     } // ShareX patch: #436
 
+                    // A drop that comes before the file list waits for it. // ShareX patch: #254
+                    let file_dropped = Rc::new(std::cell::Cell::new(None)); // ShareX patch: #254
+                    state.drag.file_read = external_read.is_none().then(|| FileRead { offer: data_offer.clone(), position, dropped: file_dropped.clone() }); // ShareX patch: #254
+
                     let pipe = Pipe::new().unwrap();
                     data_offer.receive(FILE_LIST_MIME_TYPE.to_string(), unsafe {
                         BorrowedFd::borrow_raw(pipe.write.as_raw_fd())
@@ -3047,7 +3068,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                     drop(pipe.write);
 
                     let read_task = state.common.borrow().background_executor.spawn(async {
-                        let buffer = read_fd_with_timeout(fd, PIPE_READ_TIMEOUT)?;
+                        let buffer = read_fd_limited(fd, PIPE_READ_TIMEOUT, Some(DRAG_READ_DEADLINE), DRAG_READ_MAX)?; // ShareX patch: #254
                         let text = String::from_utf8(buffer)?;
                         anyhow::Ok(text)
                     });
@@ -3073,6 +3094,10 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                                             } // ShareX patch: #436
                                         } // ShareX patch: #436
                                     } // ShareX patch: #436
+                                    // A drop waiting for it took the offer from the clipboard's list: it is over. // ShareX patch: #254
+                                    if file_dropped.get().is_some() { // ShareX patch: #254
+                                        data_offer.destroy(); // ShareX patch: #254
+                                    } // ShareX patch: #254
                                     return;
                                 }
                             };
@@ -3137,6 +3162,28 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                                 return;
                             };
                             let mut state = client.borrow_mut();
+                            // ShareX patch: #254: dropped while the list was read. GPUI gets the drag and its drop now,
+                            // unless it already holds a newer one (GPUI has one drag for all its windows).
+                            if let Some(position) = file_dropped.get() {
+                                if state.drag.is_uri_read_current(uri_read_generation) {
+                                    state.drag.file_read = None;
+                                }
+                                let newer_drag = state.drag.window.is_some();
+                                drop(state);
+                                if !newer_drag {
+                                    data_offer.finish();
+                                }
+                                data_offer.destroy();
+                                if !newer_drag {
+                                    let paths = gpui::ExternalPaths(paths);
+                                    drag_window.handle_input(PlatformInput::FileDrop(FileDropEvent::Entered { position, paths }));
+                                    drag_window.handle_input(PlatformInput::FileDrop(FileDropEvent::Submit { position }));
+                                }
+                                return;
+                            }
+                            if state.drag.is_uri_read_current(uri_read_generation) { // ShareX patch: #254
+                                state.drag.file_read = None; // ShareX patch: #254
+                            } // ShareX patch: #254
                             let input = state.drag.complete_uri_read(
                                 uri_read_generation,
                                 data_offer,
@@ -3157,6 +3204,9 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                 if let Some(read) = state.drag.reading.as_mut() { // ShareX patch: #436
                     read.position = Point::new(x.into(), y.into()); // ShareX patch: #436
                 } // ShareX patch: #436
+                if let Some(read) = state.drag.file_read.as_mut() { // ShareX patch: #254
+                    read.position = Point::new(x.into(), y.into()); // ShareX patch: #254
+                } // ShareX patch: #254
                 let Some(drag_window) = state.drag.window.clone() else {
                     return;
                 };
@@ -3174,6 +3224,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
             }
             wl_data_device::Event::Leave => {
                 state.drag.reading = None; // ShareX patch: #436
+                state.drag.file_read = None; // ShareX patch: #254
                 let external = std::mem::take(&mut state.drag.external); // ShareX patch: #436
                 let input = state.drag.handle_leave();
                 drop(state);
@@ -3194,6 +3245,16 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                     log::debug!(target: "gpui_linux::external_drop", "Wayland drop before its data: waiting"); // ShareX patch: #436
                     return; // ShareX patch: #436
                 } // ShareX patch: #436
+                // A file drag GPUI doesn't have yet, as its list hasn't come: the drop waits for the list, and the // ShareX patch: #254
+                // read's task finishes the offer, which leaves the clipboard's list of offers so nothing else destroys it. // ShareX patch: #254
+                if state.drag.window.is_none() { // ShareX patch: #254
+                    if let Some(read) = state.drag.file_read.take() { // ShareX patch: #254
+                        read.dropped.set(Some(read.position)); // ShareX patch: #254
+                        state.data_offers.retain(|o| o.inner.id() != read.offer.id()); // ShareX patch: #254
+                        log::debug!("Wayland file drop before its file list: waiting"); // ShareX patch: #254
+                        return; // ShareX patch: #254
+                    } // ShareX patch: #254
+                } // ShareX patch: #254
                 let external = std::mem::take(&mut state.drag.external); // ShareX patch: #436
                 let input = state.drag.handle_drop();
                 drop(state);
@@ -3463,6 +3524,7 @@ mod tests {
             uri_read_generation: 0,
             external: false, // ShareX patch: #436
             reading: None, // ShareX patch: #436
+            file_read: None, // ShareX patch: #254
         }
     }
 

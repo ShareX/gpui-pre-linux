@@ -295,6 +295,8 @@ pub struct X11WindowState {
     edge_constraints: Option<EdgeConstraints>,
     pub handle: AnyWindowHandle,
     last_insets: [u32; 4],
+    /// Where the window goes back to when it stops being maximized or full screen. // ShareX patch: #803
+    restore: super::restore::Restore, // ShareX patch: #803
     accesskit_adapter: Option<accesskit_unix::Adapter>,
 }
 
@@ -313,6 +315,26 @@ impl X11WindowState {
     fn is_maximized(&self) -> bool {
         // A maximized window that gets minimized will still retain its maximized state.
         !self.hidden && self.maximized_vertical && self.maximized_horizontal
+    }
+
+    // ShareX patch: #803
+    /// The window's bounds now, with and without the client-side decoration insets.
+    fn placement(&self) -> super::restore::Placement {
+        let mut inner = self.bounds;
+        let [left, right, top, bottom] = self.last_insets.map(|v| px(v as f32 / self.scale_factor));
+        inner.origin.x += left;
+        inner.origin.y += top;
+        inner.size.width -= left + right;
+        inner.size.height -= top + bottom;
+        super::restore::Placement { outer: self.bounds, inner }
+    }
+
+    // ShareX patch: #803
+    /// `window_bounds()` and `inner_window_bounds()`: a minimized window that was maximized still
+    /// reports `Maximized`, with the bounds it is restored to.
+    fn reported_bounds(&self, inner: bool) -> WindowBounds {
+        let maximized = self.maximized_vertical && self.maximized_horizontal;
+        self.restore.window_bounds(self.placement(), maximized, self.fullscreen, inner)
     }
 }
 
@@ -863,6 +885,7 @@ impl X11WindowState {
                 client_side_decorations_supported,
                 decorations: WindowDecorations::Server,
                 last_insets: [0, 0, 0, 0],
+                restore: Default::default(), // ShareX patch: #803
                 edge_constraints: None,
                 accesskit_adapter: None,
                 counter_id: sync_request_counter,
@@ -1135,6 +1158,7 @@ impl X11WindowStatePtr {
 
         let was_active = state.active;
         let was_maximized = state.maximized_vertical && state.maximized_horizontal;
+        let was_fullscreen = state.fullscreen; // ShareX patch: #803
         state.active = false;
         state.fullscreen = false;
         state.maximized_vertical = false;
@@ -1155,6 +1179,10 @@ impl X11WindowStatePtr {
             }
         }
 
+        let zoomed = state.fullscreen || (state.maximized_vertical && state.maximized_horizontal); // ShareX patch: #803
+        let placement = state.placement(); // ShareX patch: #803
+        state.restore.state(zoomed, placement, std::time::Instant::now()); // ShareX patch: #803
+
         // The urgency hint has no withdrawal signal of its own; ICCCM leaves that to
         // the client, and focus is the conventional means for the user to zero it.
         if state.active && !was_active {
@@ -1164,7 +1192,8 @@ impl X11WindowStatePtr {
         // Maximized changes without a geometry change get no ConfigureNotify, so report them as a move.
         // This ignores `hidden`, since minimizing shouldn't notify bounds observers.
         let maximized_changed =
-            (state.maximized_vertical && state.maximized_horizontal) != was_maximized;
+            (state.maximized_vertical && state.maximized_horizontal) != was_maximized
+                || state.fullscreen != was_fullscreen; // ShareX patch: #803 (full screen too)
         drop(state);
         if maximized_changed {
             let callback = self.callbacks.borrow_mut().moved.take();
@@ -1323,6 +1352,7 @@ impl X11WindowStatePtr {
 
             let is_resize = bounds.size.width != state.bounds.size.width
                 || bounds.size.height != state.bounds.size.height;
+            let before = state.placement(); // ShareX patch: #803
 
             // If it's a resize event (only width/height changed), we ignore `bounds.origin`
             // because it contains wrong values.
@@ -1331,6 +1361,8 @@ impl X11WindowStatePtr {
             } else {
                 state.bounds = bounds;
             }
+            let placement = state.placement(); // ShareX patch: #803
+            state.restore.configured(before, placement, std::time::Instant::now()); // ShareX patch: #803
 
             let gpu_size = query_render_extent(&self.xcb, self.x_window)?;
             if let Some(renderer) = &mut state.renderer {
@@ -1432,36 +1464,13 @@ impl PlatformWindow for X11Window {
     }
 
     fn window_bounds(&self) -> WindowBounds {
-        let state = self.0.state.borrow();
-        if self.is_maximized() {
-            WindowBounds::Maximized(state.bounds)
-        } else {
-            WindowBounds::Windowed(state.bounds)
-        }
+        // ShareX patch: #803 (upstream: the current bounds, also when maximized)
+        self.0.state.borrow().reported_bounds(false)
     }
 
     fn inner_window_bounds(&self) -> WindowBounds {
-        let state = self.0.state.borrow();
-        if self.is_maximized() {
-            WindowBounds::Maximized(state.bounds)
-        } else {
-            let mut bounds = state.bounds;
-            let [left, right, top, bottom] = state.last_insets;
-
-            let [left, right, top, bottom] = [
-                px((left as f32) / state.scale_factor),
-                px((right as f32) / state.scale_factor),
-                px((top as f32) / state.scale_factor),
-                px((bottom as f32) / state.scale_factor),
-            ];
-
-            bounds.origin.x += left;
-            bounds.origin.y += top;
-            bounds.size.width -= left + right;
-            bounds.size.height -= top + bottom;
-
-            WindowBounds::Windowed(bounds)
-        }
+        // ShareX patch: #803 (upstream: the current bounds when maximized)
+        self.0.state.borrow().reported_bounds(true)
     }
 
     fn content_size(&self) -> Size<Pixels> {
@@ -1707,6 +1716,11 @@ impl PlatformWindow for X11Window {
     }
 
     fn zoom(&self) {
+        {
+            let mut state = self.0.state.borrow_mut(); // ShareX patch: #803
+            let placement = state.placement(); // ShareX patch: #803
+            state.restore.zooming(placement); // ShareX patch: #803
+        }
         let state = self.0.state.borrow();
         self.set_wm_hints(
             || "X11 SendEvent to maximize a window failed.",
@@ -1718,6 +1732,11 @@ impl PlatformWindow for X11Window {
     }
 
     fn toggle_fullscreen(&self) {
+        {
+            let mut state = self.0.state.borrow_mut(); // ShareX patch: #803
+            let placement = state.placement(); // ShareX patch: #803
+            state.restore.zooming(placement); // ShareX patch: #803
+        }
         let state = self.0.state.borrow();
         self.set_wm_hints(
             || "X11 SendEvent to fullscreen a window failed.",

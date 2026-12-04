@@ -72,6 +72,10 @@ impl<T: ReceiveData> DataOffer<T> {
         self.mime_types.push(mime_type)
     }
 
+    pub fn mime_types(&self) -> &[String] { // ShareX patch: #436
+        &self.mime_types // ShareX patch: #436
+    } // ShareX patch: #436
+
     fn has_mime_type(&self, mime_type: &str) -> bool {
         self.mime_types.iter().any(|t| t == mime_type)
     }

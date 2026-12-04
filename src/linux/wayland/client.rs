@@ -576,8 +576,8 @@ fn read_external_drag(this: &WaylandClientStatePtr, state: &mut WaylandClientSta
         .background_executor
         .spawn(async { read_fd_limited(fd, PIPE_READ_TIMEOUT, Some(DRAG_READ_DEADLINE), DRAG_READ_MAX) }); // ShareX patch: #254
     // ShareX patch: #1255: the extra type through a second pipe, read at the same time and within the same limits.
-    let extra_task = read.extra_type.clone().map(|mime_type| {
-        let pipe = Pipe::new().unwrap();
+    // Without a pipe, the drag comes without it.
+    let extra_task = read.extra_type.clone().and_then(|t| Some((t, Pipe::new().log_err()?))).map(|(mime_type, pipe)| {
         read.offer.receive(mime_type, unsafe { BorrowedFd::borrow_raw(pipe.write.as_raw_fd()) });
         let fd = pipe.read;
         drop(pipe.write);

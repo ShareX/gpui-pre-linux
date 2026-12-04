@@ -1,5 +1,8 @@
 # ShareX copy of gpui-pre-linux
 
+Our copy is versioned `0.3.15+sharex.N` so builds show it is ours (build metadata, so GPUI's `=0.3.15` still
+matches); raise N with each change here.
+
 `gpui-pre-linux` 0.3.15, Zed's `gpui_linux` crate as published on crates.io, under the Apache License 2.0
 (`LICENSE-APACHE`). The first commit is the published package, unchanged. The branch `sharex` adds the patches below.
 

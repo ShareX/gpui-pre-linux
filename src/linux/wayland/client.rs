@@ -630,6 +630,36 @@ pub(crate) struct ExternalDrag {
     source: wl_data_source::WlDataSource,
     bytes: Vec<u8>,
     window: WaylandWindowStatePtr,
+    /// Called when the drag is over, for a drag the app started (`file_drag::start`); GPUI's own get // ShareX patch: #422
+    /// `FileDropEvent::Ended` instead. // ShareX patch: #422
+    on_end: Option<crate::linux::file_drag::OnEnd>, // ShareX patch: #422
+}
+
+// ShareX patch: #422
+/// Starts a drag of `paths` out of `window` for `file_drag::start`: no other drag may be running.
+fn wayland_file_drag(
+    client: &WaylandClientStatePtr,
+    window: DropWindow,
+    paths: &[std::path::PathBuf],
+    actions: crate::linux::file_drag::DragActions,
+    on_end: crate::linux::file_drag::OnEnd,
+) -> bool {
+    let DropWindow::Wayland(surface) = window else { return false };
+    let Some(rc) = client.0.upgrade() else { return false };
+    let surface = {
+        let state = rc.borrow();
+        if state.external_drag.is_some() {
+            return false;
+        }
+        state.windows.values().map(|w| w.surface()).find(|s| s.id().as_ptr() as usize == surface)
+    };
+    let Some(surface) = surface else { return false };
+    let actions = match actions {
+        crate::linux::file_drag::DragActions::Copy => DndAction::Copy,
+        crate::linux::file_drag::DragActions::CopyOrMove => DndAction::Copy | DndAction::Move,
+    };
+    let payload = ExternalDragPayload::Files(FileDragPaths::new(paths.iter().map(|p| (p.clone(), p.is_dir()))));
+    client.start_external_drag(&surface, &payload, actions, Some(on_end))
 }
 
 fn file_uri_list(paths: &FileDragPaths) -> String {
@@ -782,6 +812,8 @@ impl WaylandClientStatePtr {
         &self,
         surface: &wl_surface::WlSurface,
         payload: &ExternalDragPayload,
+        actions: DndAction, // ShareX patch: #422
+        on_end: Option<crate::linux::file_drag::OnEnd>, // ShareX patch: #422
     ) -> bool {
         let client = self.get_client();
         let mut state = client.borrow_mut();
@@ -807,13 +839,14 @@ impl WaylandClientStatePtr {
         let source =
             data_device_manager.create_data_source(&state.globals.qh, DataSourceKind::Drag);
         source.offer(FILE_LIST_MIME_TYPE.to_string());
-        source.set_actions(DndAction::Copy | DndAction::Move);
+        source.set_actions(actions); // ShareX patch: #422 (upstream: always Copy | Move)
         data_device.start_drag(Some(&source), surface, None, serial.as_raw());
 
         state.external_drag = Some(ExternalDrag {
             source,
             bytes: uri_list.into_bytes(),
             window,
+            on_end, // ShareX patch: #422
         });
         true
     }
@@ -1265,6 +1298,11 @@ impl WaylandConnection {
         // From here on, `Drop` removes whatever was registered if a later step fails.
         let client = Self(state);
         let pointer = WaylandClientStatePtr(Rc::downgrade(&client.0));
+        // Dragging files out of a window (`file_drag::start`), with the actions the app allows. // ShareX patch: #422
+        crate::linux::file_drag::register({ // ShareX patch: #422
+            let client = pointer.clone(); // ShareX patch: #422
+            move |window, paths, actions, on_end| wayland_file_drag(&client, window, paths, actions, on_end) // ShareX patch: #422
+        }); // ShareX patch: #422
 
         client.register_source(
             handle.insert_source(frame_ping_source, {
@@ -3338,12 +3376,19 @@ impl Dispatch<wl_data_source::WlDataSource, DataSourceKind> for WaylandClientSta
             }
             (
                 DataSourceKind::Drag,
-                wl_data_source::Event::DndFinished | wl_data_source::Event::Cancelled,
+                ref end @ (wl_data_source::Event::DndFinished | wl_data_source::Event::Cancelled), // ShareX patch: #422 (binding)
             ) => {
-                let Some(external_drag) = state.external_drag.take() else {
+                let finished = matches!(end, wl_data_source::Event::DndFinished); // ShareX patch: #422
+                let Some(mut external_drag) = state.external_drag.take() else {
                     return;
                 };
                 external_drag.source.destroy();
+                // A drag the app started hears whether a program took the drop; GPUI has no drag to end. // ShareX patch: #422
+                if let Some(on_end) = external_drag.on_end.take() { // ShareX patch: #422
+                    drop(state); // ShareX patch: #422
+                    on_end(finished); // ShareX patch: #422
+                    return; // ShareX patch: #422
+                } // ShareX patch: #422
 
                 let input = PlatformInput::FileDrop(FileDropEvent::Ended);
                 drop(state);

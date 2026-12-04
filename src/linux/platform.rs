@@ -1334,19 +1334,53 @@ pub(super) const PIPE_READ_TIMEOUT: Duration = Duration::from_secs(4);
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(super) fn read_fd_with_timeout(
-    mut fd: filedescriptor::FileDescriptor,
+    fd: filedescriptor::FileDescriptor,
     timeout: Duration,
 ) -> Result<Vec<u8>> {
+    read_fd_limited(fd, timeout, None, usize::MAX) // ShareX patch: #254
+}
+
+// ShareX patch: #254
+/// The most a drag's data may take to come in all, on Wayland as on X11 (`XDND_DROP_TIMEOUT`).
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(super) const DRAG_READ_DEADLINE: Duration = Duration::from_secs(5);
+
+// ShareX patch: #254
+/// The most of a drag's data read: 64 MiB, as on X11.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(super) const DRAG_READ_MAX: usize = 64 << 20;
+
+// ShareX patch: #254 (`read_fd_with_timeout`, with a total deadline and a size limit)
+/// Reads `fd` to its end, waiting at most `timeout` for each part, and failing once `deadline` has passed since the
+/// start or more than `max` bytes came, so a drag source that writes slowly or without end can't hold a drop.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(super) fn read_fd_limited(
+    mut fd: filedescriptor::FileDescriptor,
+    timeout: Duration,
+    deadline: Option<Duration>,
+    max: usize,
+) -> Result<Vec<u8>> {
+    let end = deadline.map(|d| std::time::Instant::now() + d);
     fd.set_non_blocking(true)?;
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
+        let wait = match end {
+            Some(end) => {
+                let left = end.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    anyhow::bail!("timed out reading the pipe after {:?}", deadline.unwrap_or_default());
+                }
+                left.min(timeout)
+            }
+            None => timeout,
+        };
         let mut poll_fds = [filedescriptor::pollfd {
             fd: fd.as_raw_fd(),
             events: filedescriptor::POLLIN,
             revents: 0,
         }];
-        let ready = match filedescriptor::poll(&mut poll_fds, Some(timeout)) {
+        let ready = match filedescriptor::poll(&mut poll_fds, Some(wait)) {
             Ok(ready) => ready,
             Err(filedescriptor::Error::Poll(err))
                 if err.kind() == std::io::ErrorKind::Interrupted =>
@@ -1356,11 +1390,19 @@ pub(super) fn read_fd_with_timeout(
             Err(err) => return Err(err.into()),
         };
         if ready == 0 {
+            if end.is_some_and(|end| std::time::Instant::now() >= end) {
+                continue;
+            }
             anyhow::bail!("timed out waiting for data on pipe after {timeout:?}");
         }
         match fd.read(&mut chunk) {
             Ok(0) => return Ok(buffer),
-            Ok(len) => buffer.extend_from_slice(&chunk[..len]),
+            Ok(len) => {
+                if buffer.len() + len > max {
+                    anyhow::bail!("more than {max} bytes on the pipe");
+                }
+                buffer.extend_from_slice(&chunk[..len]);
+            }
             Err(err)
                 if err.kind() == std::io::ErrorKind::WouldBlock
                     || err.kind() == std::io::ErrorKind::Interrupted => {}
@@ -1934,6 +1976,45 @@ mod tests {
     }
 
     #[cfg(any(feature = "wayland", feature = "x11"))]
+    // ShareX patch: #254
+    mod read_fd_limited {
+        use super::super::read_fd_limited;
+        use std::io::Write as _;
+        use std::time::{Duration, Instant};
+
+        #[test]
+        fn a_writer_that_never_stops_hits_the_deadline() {
+            let pipe = filedescriptor::Pipe::new().unwrap();
+            let mut write = pipe.write;
+            let writer = std::thread::spawn(move || {
+                // Writes a byte every 10 ms for 2 s: each part comes well within the part timeout.
+                for _ in 0..200 {
+                    if write.write_all(b"x").is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            });
+            let started = Instant::now();
+            let err = read_fd_limited(pipe.read, Duration::from_secs(1), Some(Duration::from_millis(150)), usize::MAX).unwrap_err();
+            assert!(err.to_string().contains("timed out"), "unexpected error: {err}");
+            assert!(started.elapsed() < Duration::from_secs(1), "the deadline, not the writer, ended it");
+            writer.join().unwrap();
+        }
+
+        #[test]
+        fn more_than_the_limit_fails_and_up_to_it_reads() {
+            let mut pipe = filedescriptor::Pipe::new().unwrap();
+            pipe.write.write_all(&[7; 100]).unwrap();
+            drop(pipe.write);
+            assert!(read_fd_limited(pipe.read, Duration::from_secs(1), None, 99).is_err());
+            let mut pipe = filedescriptor::Pipe::new().unwrap();
+            pipe.write.write_all(&[7; 100]).unwrap();
+            drop(pipe.write);
+            assert_eq!(read_fd_limited(pipe.read, Duration::from_secs(1), Some(Duration::from_secs(1)), 100).unwrap().len(), 100);
+        }
+    }
+
     mod read_fd_with_timeout {
         use super::super::{PIPE_READ_TIMEOUT, read_fd_with_timeout};
         use std::io::Write as _;

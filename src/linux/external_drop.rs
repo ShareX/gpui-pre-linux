@@ -11,8 +11,8 @@
 //!
 //! The handler hears of a drag once its data has been read ([`ExternalDropEvent::Entered`]). A drop that comes before
 //! that waits for the data, and the handler then gets `Entered` and `Dropped` one after the other. When the data
-//! can't be read (the source failed, or on X11 sent it in parts, `INCR`), the handler hears nothing and the drop is
-//! refused.
+//! can't be read (the source failed, took over 5 seconds or sent over 64 MiB), the handler hears nothing and the drop
+//! is refused. (ShareX patch: #254: data sent in parts on X11, `INCR`, is read.)
 //!
 //! The handler runs on the main thread, inside the platform's event dispatch, so it must not call back into GPUI;
 //! queue the event and handle it from a task.

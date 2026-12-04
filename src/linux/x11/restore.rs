@@ -50,7 +50,9 @@ impl Restore {
     pub fn configured(&mut self, before: Placement, placement: Placement, now: Instant) {
         self.awaiting_geometry = false;
         let normal = !self.zoomed;
-        if normal {
+        // The same geometry again (X11 sends a real and a synthetic ConfigureNotify for one change) keeps the one
+        // before it.
+        if normal && self.normal != Some(placement) {
             // The first configure: where the window was created is its normal placement.
             self.previous = self.normal.or(Some(before));
             self.normal = Some(placement);
@@ -193,6 +195,16 @@ mod tests {
             r.window_bounds(p(MAX), true, false, false),
             WindowBounds::Maximized(p(NORMAL).outer)
         );
+    }
+
+    #[test]
+    fn maximized_with_geometry_first_sent_twice() {
+        let t = Instant::now();
+        let mut r = opened(t);
+        conf(&mut r, p(MAX), ms(t, 5000));
+        conf(&mut r, p(MAX), ms(t, 5001));
+        r.state(true, p(MAX), ms(t, 5150));
+        assert_eq!(r.restore(p(MAX)), p(NORMAL));
     }
 
     #[test]

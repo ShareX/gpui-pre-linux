@@ -3,6 +3,7 @@ mod clipboard;
 mod display;
 mod drag_source; // ShareX patch: #422
 mod event;
+mod restore; // ShareX patch: #803
 mod window;
 mod xim_handler;
 

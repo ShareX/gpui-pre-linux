@@ -334,7 +334,7 @@ impl X11WindowState {
     /// reports `Maximized`, with the bounds it is restored to.
     fn reported_bounds(&self, inner: bool) -> WindowBounds {
         let maximized = self.maximized_vertical && self.maximized_horizontal;
-        self.restore.window_bounds(self.placement(), maximized, self.fullscreen, inner)
+        self.restore.window_bounds(self.placement(), maximized, self.fullscreen, inner, std::time::Instant::now())
     }
 }
 
@@ -1719,7 +1719,7 @@ impl PlatformWindow for X11Window {
         {
             let mut state = self.0.state.borrow_mut(); // ShareX patch: #803
             let placement = state.placement(); // ShareX patch: #803
-            state.restore.zooming(placement); // ShareX patch: #803
+            state.restore.zooming(placement, std::time::Instant::now()); // ShareX patch: #803
         }
         let state = self.0.state.borrow();
         self.set_wm_hints(
@@ -1735,7 +1735,7 @@ impl PlatformWindow for X11Window {
         {
             let mut state = self.0.state.borrow_mut(); // ShareX patch: #803
             let placement = state.placement(); // ShareX patch: #803
-            state.restore.zooming(placement); // ShareX patch: #803
+            state.restore.zooming(placement, std::time::Instant::now()); // ShareX patch: #803
         }
         let state = self.0.state.borrow();
         self.set_wm_hints(
